@@ -8,6 +8,17 @@ export class TFile extends TAbstractFile {
 }
 export class TFolder extends TAbstractFile {}
 
+/** Stand-in for an open note: `text` is what the editor shows (saved or not). */
+export class MarkdownView {
+  constructor(file, text) {
+    this.file = file;
+    this.text = text;
+  }
+  getViewData() {
+    return this.text;
+  }
+}
+
 export function normalizePath(path) {
   return path.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\.\//, "");
 }

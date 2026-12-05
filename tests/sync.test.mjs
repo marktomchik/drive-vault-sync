@@ -65,9 +65,12 @@ function createVault(initial = {}) {
       writeBinary: async (filePath, content) => put(filePath, new TextDecoder().decode(content))
     }
   };
+  const openViews = [];
   const app = {
     vault,
-    fileManager: { trashFile: async (file) => { files.delete(file.path); } }
+    openViews,
+    fileManager: { trashFile: async (file) => { files.delete(file.path); } },
+    workspace: { getLeavesOfType: (type) => (type === "markdown" ? openViews.map((view) => ({ view })) : []) }
   };
   return { vault, app };
 }
@@ -293,4 +296,101 @@ test("files that reappear locally after a cloud deletion are re-uploaded and cou
   assert.equal(drive.state.manifest.files["A.md"].deleted, false);
   const firstTransfer = progressStates.find((state) => state.stage === "transferring");
   assert.equal(firstTransfer.total, 3, "the total is known before the first upload");
+});
+
+/** Simulates another device having changed a synced note in the cloud. */
+async function changeInCloud(drive, filePath, text) {
+  const entry = drive.state.manifest.files[filePath];
+  drive.blobs.set(entry.driveFileId, text);
+  entry.hash = await sha(text);
+  entry.size = Buffer.byteLength(text);
+  entry.deviceId = "device-b";
+}
+
+test("text typed between the scan and the upload is uploaded with its own hash", async () => {
+  const { app, vault } = createVault({ "Note.md": "first words" });
+  const drive = createDrive();
+  const { engine, pluginData } = createEngine({ app, drive });
+  const provider = engine.options.provider;
+  const listChanges = provider.listChanges.bind(provider);
+  // The user keeps typing right after the scan.
+  provider.listChanges = async () => {
+    vault.put("Note.md", "first words and more typing");
+    return listChanges();
+  };
+
+  await engine.syncNow(false);
+
+  const remote = drive.state.manifest.files["Note.md"];
+  assert.equal(drive.blobs.get(remote.driveFileId), "first words and more typing");
+  assert.equal(remote.hash, await sha("first words and more typing"), "cloud hash must match the uploaded text");
+  assert.equal(pluginData.index["Note.md"].lastSyncedHash, remote.hash);
+  provider.listChanges = listChanges;
+  const second = await engine.syncNow(false);
+  assert.equal(second.uploads + second.downloads + second.conflicts, 0, "nothing left to do afterwards");
+});
+
+test("cloud changes are not written into a note that is open and being typed in", async () => {
+  const { app, vault } = createVault({ "Diary.md": "Morning\n\nEvening\n" });
+  const drive = createDrive();
+  const { engine } = createEngine({ app, drive });
+  await engine.syncNow(false);
+  await changeInCloud(drive, "Diary.md", "Morning\n\nEvening\nFrom laptop\n");
+
+  const file = vault.files.get("Diary.md").file;
+  file.stat = { ...file.stat, mtime: Date.now() }; // just saved by the editor
+  app.openViews.push(new shim.MarkdownView(file, "Morning\n\nEvening\n"));
+
+  const held = await engine.syncNow(false);
+  assert.equal(held.deferred, 1);
+  assert.equal(held.errors, 0);
+  assert.equal(vault.files.get("Diary.md").content, "Morning\n\nEvening\n", "the open note is left alone");
+
+  // The user typed more, then paused: the next sync merges both sides.
+  vault.put("Diary.md", "Morning\nTyped on phone\n\nEvening\n");
+  file.stat = { ...file.stat, mtime: Date.now() - 60000 };
+  app.openViews[0].text = "Morning\nTyped on phone\n\nEvening\n";
+  const merged = await engine.syncNow(false);
+  assert.equal(merged.deferred, 0);
+  const text = vault.files.get("Diary.md").content;
+  assert.match(text, /Typed on phone/);
+  assert.match(text, /From laptop/);
+});
+
+test("unsaved editor text blocks the write even when the file looks idle", async () => {
+  const { app, vault } = createVault({ "Note.md": "saved text" });
+  const drive = createDrive();
+  const { engine } = createEngine({ app, drive });
+  await engine.syncNow(false);
+  await changeInCloud(drive, "Note.md", "saved text\nfrom laptop");
+  const file = vault.files.get("Note.md").file;
+  app.openViews.push(new shim.MarkdownView(file, "saved text plus unsaved typing"));
+
+  const summary = await engine.syncNow(false);
+  assert.equal(summary.deferred, 1);
+  assert.equal(vault.files.get("Note.md").content, "saved text");
+});
+
+test("a download never replaces text typed while it was in flight", async () => {
+  const { app, vault } = createVault({ "Note.md": "line one\n" });
+  const drive = createDrive();
+  const { engine } = createEngine({ app, drive });
+  await engine.syncNow(false);
+  await changeInCloud(drive, "Note.md", "line one\nfrom laptop\n");
+  const provider = engine.options.provider;
+  const download = provider.download.bind(provider);
+  provider.download = async (filePath) => {
+    const result = await download(filePath);
+    vault.put("Note.md", "line one\ntyped meanwhile\n"); // typed during the download
+    return result;
+  };
+
+  const summary = await engine.syncNow(false);
+  assert.equal(summary.deferred, 1);
+  assert.equal(vault.files.get("Note.md").content, "line one\ntyped meanwhile\n");
+  provider.download = download;
+
+  await engine.syncNow(false);
+  assert.match(vault.files.get("Note.md").content, /typed meanwhile/);
+  assert.match(vault.files.get("Note.md").content, /from laptop/);
 });

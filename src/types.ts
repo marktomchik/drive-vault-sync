@@ -47,6 +47,8 @@ export type SyncSummary = {
   remoteDeletes: number;
   conflicts: number;
   errors: number;
+  /** Notes left for a later sync because the user was typing in them. */
+  deferred?: number;
   command?: string;
 };
 

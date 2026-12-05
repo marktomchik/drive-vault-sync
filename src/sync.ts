@@ -1,4 +1,4 @@
-import { App, Notice, TFile } from "obsidian";
+import { App, MarkdownView, Notice, TFile } from "obsidian";
 import { GoogleDriveClient } from "./drive";
 import { createLocalManifest, manifestFromIndex, updateRecordFromSync } from "./localManifest";
 import { MergeEngine } from "./merge";
@@ -11,6 +11,21 @@ import { byteSize, conflictPath, deletedCopyPath, getExtension, isLikelyText, sh
 import { LargeDeletionModal, showConflictNotice, showManualConflictModal, showRemoteDeleteConflictModal } from "./modals";
 
 const MAX_SNAPSHOT_BYTES = 1024 * 1024;
+/**
+ * A note that is open in an editor and was saved this recently is treated as "being typed in":
+ * the sync uploads it as usual but does not write cloud changes into it until the user pauses.
+ * Obsidian saves the editor about 2 seconds after the last keystroke, so this is several pauses long.
+ */
+export const EDIT_QUIET_MS = 15000;
+
+/** Thrown instead of overwriting a note the user is editing right now; the path is retried by a later sync. */
+export class LocalEditInProgress extends Error {
+  reported = false;
+  constructor(public path: string, public reason: "typing" | "unsaved" | "changed" | "created" | "missing") {
+    super("You are editing this note — cloud changes will be applied when you pause");
+    this.name = "LocalEditInProgress";
+  }
+}
 
 export type SyncEngineOptions = {
   app: App;
@@ -50,6 +65,7 @@ type SyncCounters = {
   remoteDeletes: number;
   conflicts: number;
   errors: number;
+  deferred: number;
 };
 
 export class SyncEngine {
@@ -87,7 +103,7 @@ export class SyncEngine {
     }
     this.running = true;
     const startedAt = Date.now();
-    const counters: SyncCounters = { uploads: 0, downloads: 0, localDeletes: 0, remoteDeletes: 0, conflicts: 0, errors: 0 };
+    const counters: SyncCounters = { uploads: 0, downloads: 0, localDeletes: 0, remoteDeletes: 0, conflicts: 0, errors: 0, deferred: 0 };
     const changedPaths: string[] = [];
     const deletedPaths: string[] = [];
     const safetyBackupFiles: Record<string, BackupFileSource> = {};
@@ -171,7 +187,7 @@ export class SyncEngine {
           if (localMeta && remoteMeta && !remoteMeta.deleted && localMeta.hash === baseHash && remoteMeta.hash !== baseHash) {
             changedPaths.push(path);
             await this.captureLocalBackup(safetyBackupFiles, path, localMeta);
-            await this.downloadRemote(path, remoteMeta, index, counters, localManifest);
+            await this.downloadRemote(path, remoteMeta, index, counters, localManifest, localMeta.hash);
             continue;
           }
 
@@ -219,7 +235,7 @@ export class SyncEngine {
             if (allowedDeletionKeys.has(`local:${path}`)) {
               deletedPaths.push(path);
               await this.captureLocalBackup(safetyBackupFiles, path, localMeta);
-              await this.safeLocalDelete(path, index, counters, localManifest);
+              await this.safeLocalDelete(path, index, counters, localManifest, localMeta.hash);
               continue;
             }
             // The user skipped this deletion in the review dialog: leave the file alone for now.
@@ -248,7 +264,7 @@ export class SyncEngine {
 
           if (!localMeta && remoteMeta && !remoteMeta.deleted) {
             changedPaths.push(path);
-            await this.downloadRemote(path, remoteMeta, index, counters, localManifest);
+            await this.downloadRemote(path, remoteMeta, index, counters, localManifest, null);
             continue;
           }
 
@@ -276,6 +292,14 @@ export class SyncEngine {
             }
           }
         } catch (error) {
+          if (error instanceof LocalEditInProgress) {
+            // Not an error: the user is typing in this note. Its index entry is left untouched,
+            // so the next sync compares it again and merges the cloud changes with what was typed.
+            counters.deferred += 1;
+            if (!error.reported) this.progress.note(path, "download", "skipped", error.message);
+            await this.log("sync-engine-path-deferred-while-editing", { path, reason: error.reason });
+            continue;
+          }
           // One broken file must not abort the whole sync.
           counters.errors += 1;
           const message = error instanceof Error ? error.message : String(error);
@@ -319,7 +343,8 @@ export class SyncEngine {
         localDeletes: counters.localDeletes,
         remoteDeletes: counters.remoteDeletes,
         conflicts: counters.conflicts,
-        errors: counters.errors
+        errors: counters.errors,
+        deferred: counters.deferred
       });
       showConflictNotice(counters.conflicts);
       if (manual) new Notice("Google Drive sync complete.");
@@ -378,7 +403,7 @@ export class SyncEngine {
     if (this.running) throw new Error("Google Drive sync is already running.");
     this.running = true;
     const startedAt = Date.now();
-    const counters: SyncCounters = { uploads: 0, downloads: 0, localDeletes: 0, remoteDeletes: 0, conflicts: 0, errors: 0 };
+    const counters: SyncCounters = { uploads: 0, downloads: 0, localDeletes: 0, remoteDeletes: 0, conflicts: 0, errors: 0, deferred: 0 };
     this.progress.begin("Replace the cloud copy with this vault", ["scanning", "remote", "backup", "transferring", "saving"]);
     let runError: string | undefined;
     try {
@@ -474,7 +499,7 @@ export class SyncEngine {
     if (this.running) throw new Error("Google Drive sync is already running.");
     this.running = true;
     const startedAt = Date.now();
-    const counters: SyncCounters = { uploads: 0, downloads: 0, localDeletes: 0, remoteDeletes: 0, conflicts: 0, errors: 0 };
+    const counters: SyncCounters = { uploads: 0, downloads: 0, localDeletes: 0, remoteDeletes: 0, conflicts: 0, errors: 0, deferred: 0 };
     this.progress.begin("Replace this vault with the cloud copy", ["scanning", "remote", "backup", "transferring", "saving"]);
     let runError: string | undefined;
     try {
@@ -739,9 +764,10 @@ export class SyncEngine {
           continue;
         }
         const content = await this.options.scanner.read(item.path, !localMeta.isText);
+        const sent = await this.describeSentContent(localMeta, content);
         this.progress.start(item.path, "upload", "Queued while offline");
         try {
-          await this.options.provider.upload({ ...localMeta, content });
+          await this.options.provider.upload({ ...sent.forCloud, content });
         } catch (error) {
           this.progress.finish(item.path, "error", error instanceof Error ? error.message : String(error));
           throw error;
@@ -944,7 +970,11 @@ export class SyncEngine {
     localManifest?: LocalSyncManifest
   ): Promise<void> {
     const content = await this.options.scanner.read(path, !localMeta.isText);
-    const localFile: LocalFile = { ...localMeta, content };
+    // The note may have changed since the scan (the user kept typing): the cloud and the sync
+    // baseline must describe the bytes actually sent, never the older scan result.
+    const sent = await this.describeSentContent(localMeta, content);
+    if (sent.changedSinceScan) await this.log("sync-engine-upload-newer-than-scan", { path });
+    const localFile: LocalFile = { ...sent.forCloud, content };
     this.progress.start(path, "upload");
     try {
       await this.options.provider.upload(localFile);
@@ -957,18 +987,37 @@ export class SyncEngine {
     }
     this.progress.finish(path);
     const uploadedMeta = manifest.files[path];
-    index[path] = await this.indexEntry(path, localMeta.hash, uploadedMeta?.driveFileId, uploadedMeta?.revision, content, localMeta.isText);
-    if (localManifest) updateRecordFromSync(localManifest.records, path, localMeta, uploadedMeta, this.options.getDeviceId(), false);
+    index[path] = await this.indexEntry(path, sent.forRecord.hash, uploadedMeta?.driveFileId, uploadedMeta?.revision, content, localMeta.isText);
+    if (localManifest) updateRecordFromSync(localManifest.records, path, sent.forRecord, uploadedMeta, this.options.getDeviceId(), false);
     if (counters) counters.uploads += 1;
   }
 
-  private async downloadRemote(path: string, remoteMeta: RemoteFileMeta, index: Record<string, SyncIndexEntry>, counters?: SyncCounters, localManifest?: LocalSyncManifest): Promise<void> {
+  /**
+   * @param expectedLocalHash What the local note held when this download was planned (null: no local
+   *   note). When given, the download is not written if the note changed since or is being typed in.
+   *   Left undefined only by explicit "replace this vault" actions.
+   */
+  private async downloadRemote(
+    path: string,
+    remoteMeta: RemoteFileMeta,
+    index: Record<string, SyncIndexEntry>,
+    counters?: SyncCounters,
+    localManifest?: LocalSyncManifest,
+    expectedLocalHash?: string | null
+  ): Promise<void> {
     this.progress.start(path, "download");
     let remote;
     try {
       remote = await this.options.provider.download(path);
+      // Checked after the (slow) download, right before writing, so typing during it is noticed.
+      if (expectedLocalHash !== undefined) await this.assertSafeToOverwrite(path, expectedLocalHash);
       await this.writeLocal(path, remote.content);
     } catch (error) {
+      if (error instanceof LocalEditInProgress) {
+        error.reported = true;
+        this.progress.finish(path, "skipped", error.message);
+        throw error;
+      }
       this.progress.finish(path, "error", error instanceof Error ? error.message : String(error));
       throw error;
     }
@@ -998,6 +1047,10 @@ export class SyncEngine {
     allowManualResolution = false
   ): Promise<boolean> {
     await this.log("sync-engine-conflict-resolve-start", { path, manual: allowManualResolution });
+    const policy = this.options.getConflictPolicy();
+    // Every outcome except "prefer-local" rewrites the local note: never do that (or pop up a
+    // conflict window) while the user is typing in it. A later sync merges once they pause.
+    if (policy !== "prefer-local") await this.assertSafeToOverwrite(path, localMeta.hash);
     const remoteFile = await this.options.provider.download(path);
     await this.log("sync-engine-conflict-remote-downloaded", {
       path,
@@ -1005,7 +1058,6 @@ export class SyncEngine {
       size: typeof remoteFile.content === "string" ? byteSize(remoteFile.content) : remoteFile.content.byteLength
     });
     const remoteData = typeof remoteFile.content === "string" ? new TextEncoder().encode(remoteFile.content).buffer : remoteFile.content;
-    const policy = this.options.getConflictPolicy();
     if (policy === "prefer-local") {
       if (backupFiles) this.captureRemoteBackupContent(backupFiles, path, remoteMeta, remoteData);
       await this.uploadLocal(path, localMeta, filesFolderId, manifest, index, counters, localManifest);
@@ -1013,7 +1065,7 @@ export class SyncEngine {
     }
     if (policy === "prefer-remote") {
       if (backupFiles) await this.captureLocalBackup(backupFiles, path, localMeta);
-      await this.downloadRemote(path, remoteMeta, index, counters, localManifest);
+      await this.downloadRemote(path, remoteMeta, index, counters, localManifest, localMeta.hash);
       return true;
     }
     const canTryTextMerge = localMeta.isText && isLikelyText(path) && localMeta.size <= MAX_SNAPSHOT_BYTES && remoteData.byteLength <= MAX_SNAPSHOT_BYTES;
@@ -1038,7 +1090,7 @@ export class SyncEngine {
         return true;
       }
       if (choice === "keep-remote") {
-        await this.downloadRemote(path, remoteMeta, index, counters, localManifest);
+        await this.downloadRemote(path, remoteMeta, index, counters, localManifest, await sha256Hex(localText));
         return true;
       }
       if (choice === "keep-both") {
@@ -1079,8 +1131,13 @@ export class SyncEngine {
       return false;
     }
     const mergedText = merged.status === "no-changes" ? localText : merged.content;
-    if (backupFiles) await this.captureLocalBackup(backupFiles, path, localMeta);
-    await this.writeLocal(path, mergedText);
+    if (mergedText !== localText) {
+      // Write only when the merge really adds something, and only if the note still holds exactly
+      // the text that was merged: anything typed meanwhile must never be replaced.
+      await this.assertSafeToOverwrite(path, await sha256Hex(localText));
+      if (backupFiles) await this.captureLocalBackup(backupFiles, path, localMeta);
+      await this.writeLocal(path, mergedText);
+    }
     this.progress.note(path, "merge", "done", "Edits from both devices were combined");
     const hash = await sha256Hex(mergedText);
     const localMerged: LocalFileMeta = {
@@ -1108,20 +1165,24 @@ export class SyncEngine {
     localManifest?: LocalSyncManifest
   ): Promise<void> {
     const localContent = await this.options.scanner.read(path, !localMeta.isText);
+    const localHash = await sha256Hex(localContent);
+    await this.assertSafeToOverwrite(path, localHash);
     const copyPath = conflictPath(path, this.options.getDeviceName());
     await this.log("sync-engine-keep-both-write-copy", { path, copyPath });
-    this.progress.note(path, "conflict", "done", `Kept both versions — your copy is “${copyPath.split("/").pop()}”`);
     await this.writeLocal(copyPath, localContent);
+    // Both local writes happen back to back (the copy's upload comes after), so nothing typed slips in between.
+    await this.assertSafeToOverwrite(path, localHash);
+    await this.writeLocal(path, remoteFile.content);
+    this.progress.note(path, "conflict", "done", `Kept both versions — your copy is “${copyPath.split("/").pop()}”`);
     const copyMeta: LocalFileMeta = {
       path: copyPath,
-      hash: await sha256Hex(localContent),
+      hash: localHash,
       size: byteSize(localContent),
       extension: getExtension(copyPath),
       mtime: Date.now(),
       isText: localMeta.isText
     };
     await this.uploadLocal(copyPath, copyMeta, filesFolderId, manifest, index, counters, localManifest);
-    await this.writeLocal(path, remoteFile.content);
     index[path] = await this.indexEntry(path, remoteMeta.hash, remoteMeta.driveFileId, remoteMeta.revision, remoteFile.content, remoteFile.isText);
     if (localManifest) updateRecordFromSync(localManifest.records, path, {
       path,
@@ -1144,8 +1205,15 @@ export class SyncEngine {
     if (counters) counters.remoteDeletes += 1;
   }
 
-  private async safeLocalDelete(path: string, index: Record<string, SyncIndexEntry>, counters?: SyncCounters, localManifest?: LocalSyncManifest): Promise<void> {
+  private async safeLocalDelete(
+    path: string,
+    index: Record<string, SyncIndexEntry>,
+    counters?: SyncCounters,
+    localManifest?: LocalSyncManifest,
+    expectedLocalHash?: string
+  ): Promise<void> {
     const file = this.options.app.vault.getAbstractFileByPath(path);
+    if (file instanceof TFile && expectedLocalHash !== undefined) await this.assertSafeToOverwrite(path, expectedLocalHash);
     if (file instanceof TFile) {
       this.localWrites.add(path);
       this.progress.start(path, "delete-local");
@@ -1166,6 +1234,52 @@ export class SyncEngine {
     index[path] = { ...(index[path] ?? this.emptyEntry(path)), deleted: true, lastSyncedAt: Date.now() };
     if (localManifest) updateRecordFromSync(localManifest.records, path, undefined, undefined, this.options.getDeviceId(), true);
     if (counters) counters.localDeletes += 1;
+  }
+
+  /**
+   * Throws LocalEditInProgress unless the local note can be replaced without losing anything:
+   * it must still hold exactly `expectedHash` (null: must still not exist), and must not be open
+   * in an editor that has unsaved text or was saved moments ago (the user is typing).
+   */
+  private async assertSafeToOverwrite(path: string, expectedHash: string | null): Promise<void> {
+    const file = this.options.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) {
+      if (expectedHash === null) return;
+      throw new LocalEditInProgress(path, "missing");
+    }
+    if (expectedHash === null) throw new LocalEditInProgress(path, "created");
+    const editors = this.openEditorsFor(path);
+    if (editors.length > 0 && Date.now() - file.stat.mtime < EDIT_QUIET_MS) throw new LocalEditInProgress(path, "typing");
+    const current = await this.options.scanner.read(path);
+    if (typeof current === "string") {
+      const onDisk = normalizeLineEndings(current);
+      if (editors.some((view) => normalizeLineEndings(view.getViewData()) !== onDisk)) throw new LocalEditInProgress(path, "unsaved");
+    }
+    if ((await sha256Hex(current)) !== expectedHash) throw new LocalEditInProgress(path, "changed");
+  }
+
+  private openEditorsFor(path: string): MarkdownView[] {
+    const views: MarkdownView[] = [];
+    for (const leaf of this.options.app.workspace.getLeavesOfType("markdown")) {
+      if (leaf.view instanceof MarkdownView && leaf.view.file?.path === path) views.push(leaf.view);
+    }
+    return views;
+  }
+
+  /** Hash/size of the content actually uploaded; differs from the scan when the note changed in between. */
+  private async describeSentContent(
+    localMeta: LocalFileMeta,
+    content: string | ArrayBuffer
+  ): Promise<{ forCloud: LocalFileMeta; forRecord: LocalFileMeta; changedSinceScan: boolean }> {
+    const hash = await sha256Hex(content);
+    if (hash === localMeta.hash) return { forCloud: localMeta, forRecord: localMeta, changedSinceScan: false };
+    const size = byteSize(content);
+    return {
+      forCloud: { ...localMeta, hash, size, mtime: Date.now() },
+      // The file's mtime that matches this content is unknown: 0 makes the next scan re-read and re-hash it.
+      forRecord: { ...localMeta, hash, size, mtime: 0 },
+      changedSinceScan: true
+    };
   }
 
   private async indexEntry(
@@ -1255,6 +1369,7 @@ export class SyncEngine {
       remoteDeletes: counters.remoteDeletes,
       conflicts: counters.conflicts,
       errors: counters.errors,
+      deferred: counters.deferred,
       command
     };
   }
@@ -1285,6 +1400,10 @@ function fnv1a(value: string): string {
     hash = Math.imul(hash, 16777619);
   }
   return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+function normalizeLineEndings(text: string): string {
+  return text.replace(/\r\n/g, "\n");
 }
 
 function isMergeablePath(path: string): boolean {

@@ -22,7 +22,7 @@ import { GoogleDriveProvider } from "./provider";
 import { RequestQueue } from "./queue";
 import { LocalVaultScanner } from "./scanner";
 import { DriveVaultSyncSettingTab } from "./settings";
-import { SyncEngine, TransferFailure } from "./sync";
+import { EDIT_QUIET_MS, SyncEngine, TransferFailure } from "./sync";
 import {
   BackupMeta,
   DEFAULT_SETTINGS,
@@ -48,6 +48,8 @@ const MOBILE_SCAN_CONCURRENCY = 2;
 const RESUME_CHECK_MIN_INTERVAL_MS = 15000;
 /** Vault events for files the sync itself just wrote are ignored for this long after a sync. */
 const OWN_WRITE_GRACE_MS = 5000;
+/** Notes skipped because the user was typing in them are retried once typing has paused this long. */
+const DEFERRED_RETRY_MS = EDIT_QUIET_MS + 3000;
 /** Folder name used by earlier releases; settings and sign-in are imported from it once. */
 const LEGACY_PLUGIN_ID = "google-drive-vault-sync";
 
@@ -75,6 +77,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
   private syncTimer?: number;
   private cloudWatchTimer?: number;
   private debounceTimer?: number;
+  private deferredRetryTimer?: number;
   private cloudWatchRunning = false;
   private startupSyncRunning = false;
   private syncRunning = false;
@@ -203,6 +206,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
     if (this.syncTimer !== undefined) window.clearInterval(this.syncTimer);
     if (this.cloudWatchTimer !== undefined) window.clearInterval(this.cloudWatchTimer);
     if (this.debounceTimer !== undefined) window.clearTimeout(this.debounceTimer);
+    if (this.deferredRetryTimer !== undefined) window.clearTimeout(this.deferredRetryTimer);
     if (this.logFlushTimer !== undefined) {
       window.clearTimeout(this.logFlushTimer);
       this.logFlushTimer = undefined;
@@ -555,6 +559,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
       this.dirtyPaths.clear();
       const summary = await this.syncEngine.syncNow(manual);
       if (summary) await this.recordSyncSuccess(summary);
+      if (summary?.deferred) this.scheduleDeferredRetry(summary.deferred);
       else await this.setSyncStatus({ ...this.pluginData.syncStatus, state: "idle" });
       await this.appendSyncLog("sync-finished", summary);
     } catch (error) {
@@ -602,6 +607,17 @@ export default class DriveVaultSyncPlugin extends Plugin {
     for (const path of userEdits) this.dirtyPaths.add(path);
     void this.appendSyncLog("vault-events-during-sync", { count: userEdits.length });
     this.scheduleAutoSync();
+  }
+
+  /** Cloud changes for notes being typed in were held back: try again once typing has paused. */
+  private scheduleDeferredRetry(count: number) {
+    if (this.deferredRetryTimer !== undefined) window.clearTimeout(this.deferredRetryTimer);
+    void this.appendSyncLog("deferred-retry-scheduled", { count, delayMs: DEFERRED_RETRY_MS });
+    this.deferredRetryTimer = window.setTimeout(() => {
+      this.deferredRetryTimer = undefined;
+      // A sync already running (e.g. from new typing) re-checks those notes itself and reschedules if needed.
+      if (!this.isBusy()) void this.syncNow();
+    }, DEFERRED_RETRY_MS);
   }
 
   private scheduleAutoSync() {
