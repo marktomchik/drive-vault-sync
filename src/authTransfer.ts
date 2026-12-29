@@ -1,5 +1,6 @@
 import * as QRCode from "qrcode";
 import { DRIVE_SCOPE, FULL_DRIVE_SCOPE, StoredAuth } from "./types";
+import { t } from "./strings";
 
 /** Whoever photographs the code can try passwords on it for as long as they like, so every try must be slow. */
 const PBKDF2_ITERATIONS = 600_000;
@@ -23,7 +24,7 @@ export function buildTransferUrl(payload: AuthTransferPayload): string {
 
 /** Accepts the bare code, the whole sign-in link, or the link as copied by a camera app or messenger. */
 export function decodeTransferPayload(raw: string): AuthTransferPayload {
-  if (raw.length > MAX_CODE_LENGTH) throw new Error("Not a sign-in code.");
+  if (raw.length > MAX_CODE_LENGTH) throw new Error(t("thisIsNotACompleteSign"));
   let text = raw.trim();
   try {
     text = decodeURIComponent(text);
@@ -35,8 +36,8 @@ export function decodeTransferPayload(raw: string): AuthTransferPayload {
   text = text.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
   while (text.length % 4) text += "=";
   const payload = JSON.parse(atob(text)) as AuthTransferPayload | null;
-  if (!payload || (payload.v !== 1 && payload.v !== 2) || typeof payload.encrypted !== "boolean") throw new Error("Not a sign-in code.");
-  if (payload.encrypted && !isEncryptedPayload(payload)) throw new Error("Not a sign-in code.");
+  if (!payload || (payload.v !== 1 && payload.v !== 2) || typeof payload.encrypted !== "boolean") throw new Error(t("thisIsNotACompleteSign"));
+  if (payload.encrypted && !isEncryptedPayload(payload)) throw new Error(t("thisIsNotACompleteSign"));
   return payload;
 }
 
@@ -52,7 +53,7 @@ function isEncryptedPayload(payload: EncryptedPayload): boolean {
 
 /** Only the known fields, and only when they look like a Google sign-in. The code can come from anyone. */
 function parseAuth(text: string): StoredAuth {
-  const invalid = () => new Error("This is not a valid Google sign-in. Create a new code on the other device.");
+  const invalid = () => new Error(t("thisIsNotAValidGoogle"));
   let raw: Record<string, unknown> | null;
   try {
     raw = JSON.parse(text) as Record<string, unknown> | null;
@@ -78,7 +79,7 @@ function parseAuth(text: string): StoredAuth {
 }
 
 export async function encryptAuth(auth: StoredAuth, password: string): Promise<EncryptedPayload> {
-  if (password.length < MIN_TRANSFER_PASSWORD) throw new Error(`Use a password of at least ${MIN_TRANSFER_PASSWORD} characters.`);
+  if (password.length < MIN_TRANSFER_PASSWORD) throw new Error(t("useAPasswordOfAtLeast", { limit: MIN_TRANSFER_PASSWORD }));
   const enc = new TextEncoder();
   const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
   const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
@@ -122,7 +123,7 @@ export async function decryptAuth(
   try {
     plaintext = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, data);
   } catch {
-    throw new Error("Wrong password or corrupted QR data.");
+    throw new Error(t("thePasswordDoesNotMatchThis"));
   }
   return parseAuth(new TextDecoder().decode(plaintext));
 }

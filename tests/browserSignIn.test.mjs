@@ -99,7 +99,7 @@ test("a denied answer ends the sign-in", async () => {
   const requests = answerTokenRequests(() => ({ access_token: "AT" }));
   const { auth } = createAuth();
   const session = await auth.startBrowserFlow();
-  const failed = assert.rejects(session.done, /denied/);
+  const failed = assert.rejects(session.done, /not allowed.*Sign in again/);
   assert.equal(await redirect(session, { error: "access_denied" }), 400);
   await failed;
   assert.equal(requests.length, 0);
@@ -169,7 +169,7 @@ test("other paths (favicon) do not end the sign-in; Cancel does", async () => {
 });
 
 test("needs a computer and a Desktop app client", async () => {
-  await assert.rejects(createAuth({ desktopSecret: "" }).auth.startBrowserFlow(), /Desktop app client/);
+  await assert.rejects(createAuth({ desktopSecret: "" }).auth.startBrowserFlow(), /Client ID and Client secret/);
   shim.Platform.isDesktopApp = false;
   try {
     assert.equal(canUseBrowserFlow(), false);

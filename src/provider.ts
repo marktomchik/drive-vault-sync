@@ -2,11 +2,12 @@ import { GoogleDriveClient } from "./drive";
 import { googleErrorKind } from "./googleRequest";
 import { LocalFile, ManifestSaveResult, RemoteChange, RemoteFile, RemoteFileMeta, RemoteMetadata, RemoteState } from "./types";
 import { contentFor, isLikelyText, sha256Hex } from "./utils";
+import { t } from "./strings";
 
 /** Thrown when the index turned out to be older than the file this device uploaded last. */
 export class OutdatedIndexEntry extends Error {
   constructor(path: string) {
-    super(`The cloud index is behind the uploaded file: ${path}`);
+    super(t("theCloudIndexDoesNotKnow", { path }));
     this.name = "OutdatedIndexEntry";
   }
 }
@@ -39,7 +40,7 @@ export class GoogleDriveProvider implements SyncProvider {
   }
 
   getState(): RemoteState {
-    if (!this.state) throw new Error("Sync provider has not been prepared.");
+    if (!this.state) throw new Error(t("theSyncDidNotStartProperly"));
     return this.state;
   }
 
@@ -93,7 +94,7 @@ export class GoogleDriveProvider implements SyncProvider {
    */
   async download(path: string, lastSyncedHash?: string | null): Promise<RemoteFile> {
     const entry = this.getState().manifest.files[path];
-    if (!entry || !entry.driveFileId || entry.deleted) throw new Error(`Remote file not found: ${path}`);
+    if (!entry || !entry.driveFileId || entry.deleted) throw new Error(t("isNoLongerInTheCloud", { path }));
     const data = await this.downloadVerified(path, entry, lastSyncedHash);
     const current = this.getState().manifest.files[path] ?? entry;
     const metadata = await this.getMetadata(path);
@@ -117,7 +118,7 @@ export class GoogleDriveProvider implements SyncProvider {
       return indexed;
     }
     if (info?.sha256Checksum === received) return this.adopt(path, entry, data, received);
-    throw new Error("The download was damaged on the way. The next sync will try again.");
+    throw new Error(t("theDownloadWasDamagedOnThe"));
   }
 
   private async downloadIndexedRevision(entry: RemoteFileMeta): Promise<ArrayBuffer | undefined> {
@@ -164,7 +165,7 @@ export class GoogleDriveProvider implements SyncProvider {
   async rename(oldPath: string, newPath: string): Promise<void> {
     const state = this.getState();
     const remote = state.manifest.files[oldPath];
-    if (!remote || remote.deleted) throw new Error(`Remote file not found: ${oldPath}`);
+    if (!remote || remote.deleted) throw new Error(t("isNoLongerInTheCloud2", { oldPath }));
     const renamed = await this.drive.renameVaultFile(remote.driveFileId, newPath, state.filesFolderId);
     state.manifest.files[newPath] = {
       ...remote,

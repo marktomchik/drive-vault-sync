@@ -601,9 +601,9 @@ test("9. another vault in the same Drive folder is recognised and nothing is mix
   await A.firstUpload();
   await A.sync();
   await refuses(() => B.firstUpload(), /already (holds|contains)/i);
-  assert.equal((await B.engine.compareWithCloud()).looksLikeAnotherVault, true);
-  assert.equal((await A.engine.compareWithCloud()).looksLikeAnotherVault, false);
-  assert.equal((await device(cloud, "C", { "Welcome.md": "hi" }).engine.compareWithCloud()).looksLikeAnotherVault, false);
+  assert.equal((await B.engine.previewFirstSync("cloud-to-local")).looksLikeAnotherVault, true);
+  assert.equal((await A.engine.previewFirstSync("cloud-to-local")).looksLikeAnotherVault, false);
+  assert.equal((await device(cloud, "C", { "Welcome.md": "hi" }).engine.previewFirstSync("cloud-to-local")).looksLikeAnotherVault, false);
 
   // An older version replaced the whole folder with the other vault.
   A.put("unsynced.md", "never synced");

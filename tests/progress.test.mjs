@@ -1,13 +1,8 @@
 import assert from "node:assert/strict";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { pathToFileURL } from "node:url";
 import test from "node:test";
-import { build } from "esbuild";
+import { loadSource } from "./source.mjs";
 
-const outfile = path.join(tmpdir(), `dvs-test-progress-${Date.now()}.mjs`);
-await build({ entryPoints: ["src/progress.ts"], outfile, bundle: true, platform: "node", format: "esm" });
-const { SyncProgressTracker, progressPercent, isIndeterminate } = await import(`${pathToFileURL(outfile).href}?${Date.now()}`);
+const { SyncProgressTracker, progressPercent, isIndeterminate } = await loadSource({ progress: ["SyncProgressTracker", "progressPercent", "isIndeterminate"] });
 
 test("tracks stages, transfers, counters and errors", () => {
   const emitted = [];

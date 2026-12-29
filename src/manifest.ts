@@ -1,4 +1,5 @@
 import { RemoteFileMeta, RemoteManifest } from "./types";
+import { t } from "./strings";
 
 const MANIFEST_VERSION = 1;
 
@@ -8,25 +9,25 @@ export function parseManifest(bytes: ArrayBuffer): RemoteManifest {
   try {
     value = JSON.parse(new TextDecoder().decode(bytes));
   } catch {
-    throw damaged(bytes.byteLength === 0 ? "it is empty" : "it cannot be read");
+    throw damaged(bytes.byteLength === 0 ? t("itIsEmpty") : t("itCannotBeRead"));
   }
-  if (!isObject(value)) throw damaged("it has no content");
+  if (!isObject(value)) throw damaged(t("itHasNoContent"));
   if (typeof value.version === "number" && value.version > MANIFEST_VERSION) {
-    throw new Error("The cloud index was saved by a newer version of Drive Vault Sync. Update the plugin on this device.");
+    throw new Error(t("theCloudIndexWasSavedBy"));
   }
-  if (value.version !== MANIFEST_VERSION || !isObject(value.files)) throw damaged("the list of files is missing");
+  if (value.version !== MANIFEST_VERSION || !isObject(value.files)) throw damaged(t("theListOfFilesIsMissing"));
   const files: Record<string, RemoteFileMeta> = {};
   for (const [path, entry] of Object.entries(value.files)) {
-    if (!isObject(entry)) throw damaged(`the entry for “${path}” is broken`);
+    if (!isObject(entry)) throw damaged(t("theEntryForIsBroken", { path }));
     const complete = typeof entry.driveFileId === "string" && entry.driveFileId !== "" && typeof entry.hash === "string" && entry.hash !== "";
-    if (entry.deleted !== true && !complete) throw damaged(`the entry for “${path}” is incomplete`);
+    if (entry.deleted !== true && !complete) throw damaged(t("theEntryForIsIncomplete", { path }));
     files[path] = { ...(entry as RemoteFileMeta), path, deleted: entry.deleted === true };
   }
   return { ...(value as RemoteManifest), files };
 }
 
 function damaged(detail: string): Error {
-  return new Error(`The cloud index on Google Drive is damaged: ${detail}. Nothing was changed. In Google Drive, right-click “.obsidian-sync-manifest.json” in the sync folder, open its version history and restore the previous version.`);
+  return new Error(t("theCloudIndexOnGoogleDrive", { detail }));
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

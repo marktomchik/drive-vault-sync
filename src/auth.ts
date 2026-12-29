@@ -1,8 +1,10 @@
 import type { Server } from "http";
 import { Platform, Plugin, RequestUrlParam, RequestUrlResponse } from "obsidian";
-import { formatRequestError, isDnsResolutionError, requestGoogleUrl } from "./googleRequest";
+import { explainError } from "./errors";
+import { ConnectionError, formatRequestError, isDnsResolutionError, isNetworkError, requestGoogleUrl } from "./googleRequest";
 import { DRIVE_SCOPE, FULL_DRIVE_SCOPE, PluginData, StoredAuth } from "./types";
 import { sleep } from "./utils";
+import { t } from "./strings";
 
 const DEVICE_ENDPOINT = "https://oauth2.googleapis.com/device/code";
 const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
@@ -68,7 +70,7 @@ type NetworkDiagnosticTest = {
 export async function runGoogleNetworkDiagnostics(clientId: string, clientSecret: string): Promise<NetworkDiagnosticResult[]> {
   const tests: NetworkDiagnosticTest[] = [
     {
-      name: "OAuth device endpoint",
+      name: t("oauthDeviceEndpoint"),
       host: "oauth2.googleapis.com",
       request: {
         url: DEVICE_ENDPOINT,
@@ -79,7 +81,7 @@ export async function runGoogleNetworkDiagnostics(clientId: string, clientSecret
       }
     },
     {
-      name: "OAuth token endpoint",
+      name: t("oauthTokenEndpoint"),
       host: "oauth2.googleapis.com",
       request: {
         url: TOKEN_ENDPOINT,
@@ -94,10 +96,10 @@ export async function runGoogleNetworkDiagnostics(clientId: string, clientSecret
         throw: false
       },
       expectedError: "invalid_grant",
-      note: "Expected for this diagnostic request because it uses a fake refresh token. It proves the device reached Google's token endpoint."
+      note: t("expectedForThisDiagnosticRequestBecause")
     },
     {
-      name: "Drive API endpoint",
+      name: t("driveApiEndpoint"),
       host: "www.googleapis.com",
       request: {
         url: DRIVE_ABOUT_ENDPOINT,
@@ -106,7 +108,7 @@ export async function runGoogleNetworkDiagnostics(clientId: string, clientSecret
       }
     },
     {
-      name: "Google Accounts endpoint",
+      name: t("googleAccountsEndpoint"),
       host: "accounts.google.com",
       request: {
         url: GOOGLE_ACCOUNTS_ENDPOINT,
@@ -208,12 +210,12 @@ async function pkceChallenge(verifier: string): Promise<string> {
   return base64Url(new Uint8Array(digest));
 }
 
-const SIGNED_IN_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Drive Vault Sync</title></head>
+const signedInPage = () => `<!doctype html><html><head><meta charset="utf-8"><title>Drive Vault Sync</title></head>
 <body style="font-family:system-ui,sans-serif;text-align:center;padding:48px">
-<h2>Signed in</h2><p>You can close this tab and return to Obsidian.</p></body></html>`;
-const SIGN_IN_FAILED_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Drive Vault Sync</title></head>
+<h2>${t("signedIn")}</h2><p>${t("youCanCloseThisTabAnd")}</p></body></html>`;
+const signInFailedPage = () => `<!doctype html><html><head><meta charset="utf-8"><title>Drive Vault Sync</title></head>
 <body style="font-family:system-ui,sans-serif;text-align:center;padding:48px">
-<h2>Sign-in did not finish</h2><p>Return to Obsidian and try again.</p></body></html>`;
+<h2>${t("signInDidNotFinish")}</h2><p>${t("returnToObsidianAndTryAgain")}</p></body></html>`;
 
 const FATAL_TOKEN_ERRORS = new Set(["invalid_grant", "invalid_client", "unauthorized_client", "invalid_scope"]);
 const REFRESH_ATTEMPTS = 3;
@@ -254,7 +256,7 @@ export class GoogleAuth {
       throw: false
     }, "oauth2.googleapis.com");
     if (response.status < 200 || response.status >= 300) {
-      throw new Error(`Google device authorization failed (${response.status}).`);
+      throw new Error(this.formatTokenError(readTokenError(response), response.status));
     }
     const device = response.json as DeviceResponse;
     let cancelled = false;
@@ -276,9 +278,9 @@ export class GoogleAuth {
   async startBrowserFlow(fullAccess = false): Promise<BrowserFlowSession> {
     const clientId = this.getDesktopClientId().trim();
     const clientSecret = this.getDesktopClientSecret().trim();
-    if (!clientId || !clientSecret) throw new Error("Add the Desktop app client ID and secret in the Drive Vault Sync settings first.");
+    if (!clientId || !clientSecret) throw new Error(t("enterTheClientIdAndClient2"));
     const http = nodeHttp();
-    if (!Platform.isDesktopApp || !http) throw new Error("Browser sign-in works only in the desktop app. On a phone, use “Sign in on another device”.");
+    if (!Platform.isDesktopApp || !http) throw new Error(t("browserSignInWorksOnlyIn"));
     const verifier = randomBase64Url(48);
     const challenge = await pkceChallenge(verifier);
     const state = randomBase64Url(24);
@@ -308,7 +310,7 @@ export class GoogleAuth {
         closeServer();
         reject(error);
       };
-      const timeout = window.setTimeout(() => fail(new Error("Google sign-in timed out. Try again.")), BROWSER_SIGN_IN_TIMEOUT_MS);
+      const timeout = window.setTimeout(() => fail(new Error(t("googleDidNotAnswerInTime"))), BROWSER_SIGN_IN_TIMEOUT_MS);
       server.on("request", (request, response) => {
         // Any page or program on this computer can call this address. Only an answer with our `state` is Google's;
         // everything else is turned away without ending the sign-in.
@@ -322,10 +324,10 @@ export class GoogleAuth {
         const error = params.get("error");
         const ok = !error && !!code;
         response.writeHead(ok ? 200 : 400, { "Content-Type": "text/html; charset=utf-8", Connection: "close" });
-        response.end(ok ? SIGNED_IN_PAGE : SIGN_IN_FAILED_PAGE);
+        response.end(ok ? signedInPage() : signInFailedPage());
         if (settled) return;
-        if (error === "access_denied") return fail(new Error("Google authorization was denied."));
-        if (error || !code) return fail(new Error(error ? `Google sign-in failed: ${error.slice(0, 100)}` : "Google sign-in returned an unexpected answer."));
+        if (error === "access_denied") return fail(new Error(t("accessWasNotAllowedOnGoogles")));
+        if (error || !code) return fail(new Error(error ? t("googleRefusedTheSignInCheck", { part: error.slice(0, 100) }) : t("googleSentAnIncompleteAnswerPress")));
         settled = true;
         window.clearTimeout(timeout);
         closeServer();
@@ -345,7 +347,7 @@ export class GoogleAuth {
     });
     return {
       authUrl: `${AUTH_ENDPOINT}?${query.toString()}`,
-      cancel: () => fail(new Error("Google authorization cancelled.")),
+      cancel: () => fail(new Error(t("signInCancelledNothingWasChanged"))),
       done
     };
   }
@@ -379,24 +381,24 @@ export class GoogleAuth {
   }
 
   async getValidAccessToken(): Promise<string> {
-    if (!this.auth?.access_token) throw new Error("Google Drive is not connected.");
+    if (!this.auth?.access_token) throw new Error(t("googleDriveIsNotConnectedOpen"));
     if (this.auth.expires_at - Date.now() > 60000) return this.auth.access_token;
     await this.refresh();
-    if (!this.auth?.access_token) throw new Error("Google Drive is not connected.");
+    if (!this.auth?.access_token) throw new Error(t("googleDriveIsNotConnectedOpen"));
     return this.auth.access_token;
   }
 
   /** Asks Google for a new access token even though the current one has not expired yet (Google rejected it). */
   async renewAccessToken(): Promise<string> {
     await this.refresh();
-    if (!this.auth?.access_token) throw new Error("Google Drive is not connected.");
+    if (!this.auth?.access_token) throw new Error(t("googleDriveIsNotConnectedOpen"));
     return this.auth.access_token;
   }
 
   private async storeNewSignIn(body: TokenResponse, accessToken: string, clientId: string, clientSecret: string): Promise<StoredAuth> {
     const scopes = (body.scope ?? "").split(/\s+/);
     if (!scopes.includes(DRIVE_SCOPE) && !scopes.includes(FULL_DRIVE_SCOPE)) {
-      throw new Error("Google did not allow access to Google Drive. Sign in again and leave the Google Drive permission ticked.");
+      throw new Error(t("googleDidNotAllowAccessTo"));
     }
     const auth: StoredAuth = {
       access_token: accessToken,
@@ -462,9 +464,9 @@ export class GoogleAuth {
     let intervalMs = Math.max(1, device.interval ?? 5) * 1000;
     const expiresAt = Date.now() + device.expires_in * 1000;
     while (Date.now() < expiresAt) {
-      if (isCancelled()) throw new Error("Google authorization cancelled.");
+      if (isCancelled()) throw new Error(t("signInCancelledNothingWasChanged"));
       await sleep(intervalMs);
-      if (isCancelled()) throw new Error("Google authorization cancelled.");
+      if (isCancelled()) throw new Error(t("signInCancelledNothingWasChanged"));
       const response = await this.requestGoogle({
         url: TOKEN_ENDPOINT,
         method: "POST",
@@ -486,11 +488,11 @@ export class GoogleAuth {
         intervalMs += 5000;
         continue;
       }
-      if (body.error === "expired_token") throw new Error("Google authorization code expired.");
-      if (body.error === "access_denied") throw new Error("Google authorization was denied.");
+      if (body.error === "expired_token") throw new Error(t("theCodeHasExpiredPressConnect"));
+      if (body.error === "access_denied") throw new Error(t("accessWasNotAllowedOnGoogles"));
       throw new Error(this.formatTokenError(body, response.status));
     }
-    throw new Error("Google authorization code expired.");
+    throw new Error(t("theCodeHasExpiredPressConnect"));
   }
 
   /** Single-flight refresh: concurrent callers share one token request instead of racing. */
@@ -505,12 +507,13 @@ export class GoogleAuth {
   private async doRefresh(): Promise<void> {
     if (!this.auth?.refresh_token) {
       await this.markDisconnected();
-      throw new Error("Google session expired. Please reconnect.");
+      throw new Error(t("thisGoogleSignInIsNo"));
     }
     // Tokens are refreshed with the client that issued them; older sign-ins did not store it.
     const clientId = this.auth.client_id?.trim() || this.requireClientId();
     const clientSecret = this.auth.client_secret?.trim() || this.requireClientSecret();
-    let lastError = "Google token refresh failed.";
+    let lastError = "";
+    let offline = false;
     for (let attempt = 0; attempt < REFRESH_ATTEMPTS; attempt++) {
       if (attempt > 0) await sleep(REFRESH_RETRY_DELAY_MS * attempt);
       let response: RequestUrlResponse;
@@ -529,7 +532,8 @@ export class GoogleAuth {
         }, "oauth2.googleapis.com");
       } catch (error) {
         // Transient network failure: keep the session and retry.
-        lastError = formatRequestError(error);
+        lastError = explainError(error);
+        offline = isNetworkError(error);
         continue;
       }
       const body = (response.json ?? {}) as TokenResponse;
@@ -550,28 +554,35 @@ export class GoogleAuth {
         throw new Error(this.formatTokenError(body, response.status));
       }
       lastError = this.formatTokenError(body, response.status);
+      offline = false;
     }
-    throw new Error(`Could not refresh the Google Drive session (${lastError}). Will retry automatically.`);
+    const failure = t("googleDidNotConfirmTheSign", { lastError });
+    throw offline ? new ConnectionError(failure) : new Error(failure);
   }
 
   private requireClientId(): string {
     const clientId = this.getClientId().trim();
-    if (!clientId) throw new Error("Add a Google OAuth client ID in the Drive Vault Sync settings first.");
+    if (!clientId) throw new Error(t("enterTheClientIdInThe"));
     return clientId;
   }
 
   private requireClientSecret(): string {
     const clientSecret = this.getClientSecret().trim();
-    if (!clientSecret) throw new Error("Add a Google OAuth client secret in the Drive Vault Sync settings first.");
+    if (!clientSecret) throw new Error(t("enterTheClientSecretInThe"));
     return clientSecret;
   }
 
+  /** Google's own texts are written for developers; these say what to press. */
   private formatTokenError(body: TokenResponse, status: number): string {
-    const message = body.error_description || body.error || `Google token request failed (${status}).`;
-    if (message.toLowerCase().includes("client secret")) {
-      return "This OAuth client requires a client secret. Copy the client secret from Google Cloud Console and paste it in the Drive Vault Sync settings.";
+    const details = `${body.error ?? ""} ${body.error_description ?? ""}`.toLowerCase();
+    if (details.includes("client secret") || details.includes("client_secret")) {
+      return t("googleDidNotAcceptTheClient");
     }
-    return message;
+    if (/invalid_client|unauthorized_client|deleted_client/.test(details)) {
+      return t("googleDoesNotAcceptThisKey");
+    }
+    if (details.includes("invalid_grant")) return t("thisGoogleSignInIsNo");
+    return t("googleRefusedTheSignInTry", { value: body.error_description || body.error || status });
   }
 
   private async requestGoogle(options: RequestUrlParam, host: string): Promise<RequestUrlResponse> {
@@ -585,9 +596,18 @@ export class GoogleAuth {
   private formatNetworkError(error: unknown, host: string): Error {
     const message = formatRequestError(error);
     if (isDnsResolutionError(error)) {
-      return new Error(`Could not resolve ${host}. Check the mobile device internet connection, Private DNS/VPN settings, and whether Obsidian has network access, then try connecting Google Drive again.`);
+      return new ConnectionError(t("thisDeviceCannotFindGoogleCheck", { host }));
     }
     return error instanceof Error ? error : new Error(message);
+  }
+}
+
+/** An error page is not always JSON. */
+function readTokenError(response: RequestUrlResponse): TokenResponse {
+  try {
+    return (response.json ?? {}) as TokenResponse;
+  } catch {
+    return {};
   }
 }
 

@@ -5,6 +5,7 @@ import { copyManifest, mergeManifests, parseManifest } from "./manifest";
 import { BackupData, BackupFileSource, BackupMeta, ManifestSaveResult, RemoteManifest, RemoteSnapshotMeta, RemoteState } from "./types";
 import { RequestQueue } from "./queue";
 import { byteSize, encodeQuery } from "./utils";
+import { t } from "./strings";
 
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
 const UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
@@ -209,7 +210,7 @@ export class GoogleDriveClient {
       changedByOthers = true;
     };
     for (let attempt = 0; ; attempt += 1) {
-      if (attempt === MAX_SAVE_ATTEMPTS) throw new Error("Other devices keep saving the cloud index at the same time. The next sync will try again.");
+      if (attempt === MAX_SAVE_ATTEMPTS) throw new Error(t("otherDevicesKeepSavingTheCloud"));
       state.manifest.updatedAt = Date.now();
       if (!state.manifestFileId) {
         const created = await this.createFile(MANIFEST_NAME, state.rootFolderId, manifestJson(state.manifest), "application/json");
@@ -227,7 +228,7 @@ export class GoogleDriveClient {
       }
       const fileId = state.manifestFileId;
       const head = await this.getFileInfo(fileId);
-      if (!head || head.trashed) throw new Error("The cloud index disappeared from Google Drive during the sync. Nothing was saved; check the Google Drive trash.");
+      if (!head || head.trashed) throw new Error(t("theCloudIndexDisappearedFromGoogle"));
       if (head.headRevisionId !== state.manifestRevision) {
         mergeInto(await this.downloadManifest(fileId, head.headRevisionId));
         state.manifestRevision = head.headRevisionId;
@@ -390,7 +391,7 @@ export class GoogleDriveClient {
   /** An earlier version of a file; Drive keeps them for about 30 days. */
   async downloadRevision(fileId: string, revisionId: string, size?: number): Promise<ArrayBuffer> {
     const url = `${DRIVE_API}/files/${encodeURIComponent(fileId)}/revisions/${encodeURIComponent(revisionId)}?alt=media`;
-    const response = await this.call("download of an earlier version", { url, method: "GET" }, { bytes: size });
+    const response = await this.call("download-version", { url, method: "GET" }, { bytes: size });
     return response.arrayBuffer;
   }
 
@@ -557,7 +558,7 @@ export class GoogleDriveClient {
 
   private checkReceived(file: DriveFile, hash: string | undefined): DriveFile {
     if (hash && file.sha256Checksum && file.sha256Checksum !== hash) {
-      throw new Error("The file arrived on Google Drive damaged. The next sync will send it again.");
+      throw new Error(t("theFileArrivedOnGoogleDrive"));
     }
     return file;
   }

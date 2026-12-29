@@ -14,6 +14,7 @@ import {
   planExternalImport,
   trashOlderCopies
 } from "./externalImport";
+import { explainError } from "./errors";
 import { googleErrorKind, isNetworkError } from "./googleRequest";
 import { createLocalManifest, manifestFromIndex, updateRecordFromSync } from "./localManifest";
 import { manifestChanged } from "./manifest";
@@ -25,7 +26,7 @@ import { SyncProgressTracker } from "./progress";
 import { LocalVaultScanner, ScanCacheEntry } from "./scanner";
 import { DEFAULT_RECENT_FIRST_DAYS, recentFirst, recentFirstMetas } from "./syncOrder";
 import {
-  BackupFileEntry, BackupFileSource, BackupMode, CloudLink, ConflictPolicy, ExternalImportMode, LocalFile, LocalFileMeta, LocalSyncManifest,
+  BackupFileEntry, BackupFileSource, BackupMode, CloudLink, ConflictPolicy, ExternalImportMode, InitialSyncDirection, LocalFile, LocalFileMeta, LocalSyncManifest,
   ManifestSaveResult, PendingWrite, PlannedDeletion, RemoteFile, RemoteFileMeta, RemoteManifest, RemoteState, RemoteSyncCommand,
   SyncIndexEntry, SyncProgressState, SyncQueueItem, SyncRecord, SyncSummary
 } from "./types";
@@ -33,6 +34,7 @@ import {
   byteSize, conflictPath, contentFor, getExtension, isLikelyText, isSafeVaultPath, sha256Hex, toBytes, unique, unstorableReason, writeVaultFileStrict
 } from "./utils";
 import { LargeDeletionModal, showConflictNotice, showManualConflictModal, showRemoteDeleteConflictModal } from "./modals";
+import { t } from "./strings";
 
 const MAX_SNAPSHOT_BYTES = 1024 * 1024;
 /**
@@ -46,7 +48,7 @@ export const EDIT_QUIET_MS = 15000;
 export class LocalEditInProgress extends Error {
   reported = false;
   constructor(public path: string, public reason: "typing" | "unsaved" | "changed" | "created" | "missing") {
-    super("You are editing this note — cloud changes will be applied when you pause");
+    super(t("youAreEditingThisNoteCloud"));
     this.name = "LocalEditInProgress";
   }
 }
@@ -109,13 +111,24 @@ export type SyncEngineOptions = {
 
 export type TransferFailure = { path: string; error: string };
 
-export type CloudComparison = {
+/** What the first sync would do, counted without changing anything. */
+export type FirstSyncPreview = {
   /** Files in the cloud copy; 0 when this account holds none yet. */
   cloudFiles: number;
   localFiles: number;
   /** Paths that exist on both sides. */
   common: number;
   looksLikeAnotherVault: boolean;
+  /** Files to send when this vault is uploaded. */
+  upload: number;
+  /** When the cloud copy is downloaded: files missing here, files with other content here, files that already match. */
+  download: number;
+  replace: number;
+  same: number;
+  /** Cloud files whose names this device cannot store. */
+  unstorable: number;
+  /** Files that exist only on this device. */
+  localOnly: string[];
 };
 
 type SyncCounters = {
@@ -166,6 +179,8 @@ export class SyncEngine {
   private pendingDedupe?: { state: RemoteState; paths: string[] | null };
   /** Messages already shown, so a problem that stays does not pop up with every automatic sync. */
   private shownNotices = new Map<string, string>();
+  /** Hashes from the preview of the first sync, so the files are not read twice. */
+  private previewedFiles?: Record<string, LocalFileMeta>;
 
   constructor(private options: SyncEngineOptions) {}
 
@@ -191,7 +206,7 @@ export class SyncEngine {
 
   async syncNow(manual = false): Promise<SyncSummary | undefined> {
     if (this.running) {
-      if (manual) new Notice("Google Drive sync is already running.");
+      if (manual) new Notice(t("googleDriveSyncIsAlreadyRunning"));
       return;
     }
     this.running = true;
@@ -199,7 +214,7 @@ export class SyncEngine {
     const counters = newCounters();
     const failures = new Map<string, string>();
     const handled = new Set<string>();
-    this.progress.begin("Sync");
+    this.progress.begin(t("sync"));
     let runError: string | undefined;
     try {
       await this.log("sync-engine-start", { manual });
@@ -215,13 +230,13 @@ export class SyncEngine {
       counters.errors = failures.size;
       await this.log("sync-engine-finished", { ...counters });
       showConflictNotice(counters.conflicts);
-      if (manual) new Notice("Google Drive sync complete.");
+      if (manual) new Notice(t("googleDriveSyncComplete"));
       const failed = [...failures].map(([path, error]) => ({ path, error }));
       await this.reportFailedTransfers(failed, "sync-engine-summary-failures", manual);
       await this.options.persistFailures?.(failed, attempted, "sync");
       return this.summary(startedAt, counters);
     } catch (error) {
-      runError = errorText(error);
+      runError = explainError(error);
       throw error;
     } finally {
       this.running = false;
@@ -233,7 +248,7 @@ export class SyncEngine {
   private async syncPass(
     manual: boolean, pass: number, counters: SyncCounters, failures: Map<string, string>, handled: Set<string>
   ): Promise<{ again: boolean; paths: string[] } | undefined> {
-    this.progress.setStage("remote", "Reading the cloud index from Google Drive…");
+    this.progress.setStage("remote", t("readingTheCloudIndexFromGoogle"));
     const state = await this.options.provider.prepare();
     const run: Run = {
       state,
@@ -249,7 +264,7 @@ export class SyncEngine {
       cache: this.buildScanCache(),
       onProgress: (scanned, total) => this.progress.setScanProgress(scanned, total)
     });
-    this.progress.setStage("planning", "Comparing this vault with the cloud…");
+    this.progress.setStage("planning", t("comparingThisVaultWithTheCloud"));
     const pending = { ...this.options.getPendingWrites?.() };
     if (await this.recoverInterruptedWrites(run, local, pending)) local = await this.options.scanner.scan({ cache: this.buildScanCache() });
     const externalScanAt = pass === 1 ? await this.importExternalFiles(state, local, manual) : undefined;
@@ -296,13 +311,13 @@ export class SyncEngine {
     }
     await this.log("sync-engine-paths-planned", { pathCount: paths.length });
     if (!await this.reviewDeletions(paths, actions, local, run)) {
-      new Notice("Google Drive sync cancelled.");
+      new Notice(t("googleDriveSyncCancelled"));
       return undefined;
     }
 
     this.progress.growTotalBy([...actions.values()].filter((action) => ["upload", "download", "conflict", "delete-conflict"].includes(action)).length);
     const plannedTotal = this.progress.getState().total;
-    this.progress.setStage("transferring", plannedTotal > 0 ? "Transferring files…" : "Everything is already in sync", plannedTotal);
+    this.progress.setStage("transferring", plannedTotal > 0 ? t("transferringFiles") : t("everythingIsAlreadyInSync"), plannedTotal);
     await this.journalDownloads(paths, actions, local, state.manifest);
     const routineBackups = this.shouldCaptureRoutineBackups(state.manifest);
     for (const path of paths) {
@@ -315,7 +330,7 @@ export class SyncEngine {
     }
 
     await this.finishBackup(run);
-    this.progress.setStage("saving", "Saving the sync index…");
+    this.progress.setStage("saving", t("savingTheSyncIndex"));
     const saved = await this.saveRun(run, localManifest);
     if (this.pendingAdopted) {
       await this.options.addExternalAdopted?.(this.pendingAdopted);
@@ -325,7 +340,7 @@ export class SyncEngine {
     if (externalScanAt !== undefined) await this.options.setExternalScanAt?.(externalScanAt);
     if (command) {
       await this.markCommandApplied(command.id);
-      new Notice(`Drive Vault Sync: ${command.createdByDeviceName} replaced the cloud copy; this vault was synced with it.`);
+      new Notice(t("driveVaultSyncReplacedTheCloud", { createdByDeviceName: command.createdByDeviceName }));
     }
     if (run.driveFull) throw run.driveFull;
     return { again: saved.changedByOthers || saved.contested.length > 0 || run.again, paths };
@@ -390,7 +405,7 @@ export class SyncEngine {
         if (!resolved) {
           run.counters.conflicts += 1;
           run.handled.add(path);
-          this.progress.note(path, "conflict", "skipped", "Changed on both sides — skipped for now");
+          this.progress.note(path, "conflict", "skipped", t("changedOnBothSidesSkippedFor"));
         }
       }
     }
@@ -412,8 +427,8 @@ export class SyncEngine {
       await this.log("sync-engine-outdated-index-entry", { path });
       return;
     }
-    const message = errorText(error);
-    await this.log("sync-engine-path-failed", { path, error: message });
+    const message = explainError(error);
+    await this.log("sync-engine-path-failed", { path, error: rawError(error) });
     const kind = googleErrorKind(error);
     if (kind === "auth") throw error;
     if (kind === "full") run.driveFull ??= error as Error;
@@ -460,9 +475,9 @@ export class SyncEngine {
       try {
         saved = await this.options.provider.save();
       } catch (error) {
-        const message = errorText(error);
-        await this.log("sync-engine-manifest-save-failed", { error: message });
-        this.showOnce("index", `Google Drive sync: the cloud index could not be saved (${message}). Your notes stay as they are and the next sync will try again.`);
+        const message = explainError(error);
+        await this.log("sync-engine-manifest-save-failed", { error: rawError(error) });
+        this.showOnce("index", t("googleDriveSyncTheCloudIndex", { message }));
         throw error;
       }
       this.shownNotices.delete("index");
@@ -504,7 +519,7 @@ export class SyncEngine {
     const known = knownLivePaths(index, records);
     if (!state.manifestFileId) {
       if (known.length === 0) return;
-      throw new Error("The cloud index was not found in this Google Drive account, although this vault has been synced before. Nothing was changed. Check that you are signed in with the right Google account and that the sync folder is not in the Google Drive trash. To start over on purpose, use “Reset local sync index” in the settings.");
+      throw new Error(t("theCloudIndexWasNotFound"));
     }
     const link = this.options.getCloudLink?.();
     if (link?.vaultId === state.manifest.vaultId || known.length === 0) return;
@@ -514,23 +529,49 @@ export class SyncEngine {
       ? common < known.length / 2
       : known.length >= MIN_FILES_TO_COMPARE && cloudFiles >= MIN_FILES_TO_COMPARE && common < known.length / 10;
     if (foreign) {
-      throw new Error(`The Google Drive folder “${this.options.getRemoteFolderName()}” now holds another vault. Nothing was changed. Choose a different Google Drive folder name for this vault in the settings, one for each vault.`);
+      throw new Error(t("theGoogleDriveFolderNowHolds", { remoteFolderName: this.options.getRemoteFolderName() }));
     }
   }
 
-  /** What the first sync is about to connect, so the user can be warned before choosing a direction. */
-  async compareWithCloud(): Promise<CloudComparison> {
-    const state = await this.options.drive.loadRemoteState(this.options.getRemoteFolderName(), this.options.getVaultId());
-    const cloud = Object.values(state.manifest.files).filter((file) => !file.deleted && isSafeVaultPath(file.path)).map((file) => file.path);
-    const local = new Set(this.options.app.vault.getFiles().map((file) => file.path).filter((path) => !this.isExcluded(path)));
-    const common = cloud.filter((path) => local.has(path)).length;
-    const smaller = Math.min(cloud.length, local.size);
-    return {
-      cloudFiles: cloud.length,
-      localFiles: local.size,
-      common,
-      looksLikeAnotherVault: smaller >= MIN_FILES_TO_COMPARE && common < smaller / 10
-    };
+  /** Counts what the first sync would do, so it can be confirmed first. Changes no file here or in the cloud copy. */
+  async previewFirstSync(direction: InitialSyncDirection): Promise<FirstSyncPreview> {
+    this.progress.begin(t("countTheFiles"), ["remote", "scanning"]);
+    let runError: string | undefined;
+    try {
+      this.progress.setStage("remote", t("readingTheCloudIndexFromGoogle"));
+      const { manifest } = await this.options.drive.loadRemoteState(this.options.getRemoteFolderName(), this.options.getVaultId());
+      const cloud = Object.values(manifest.files).filter((file) => !file.deleted && isSafeVaultPath(file.path) && !this.isExcluded(file.path));
+      const preview: FirstSyncPreview = {
+        cloudFiles: cloud.length, localFiles: 0, common: 0, looksLikeAnotherVault: false,
+        upload: 0, download: 0, replace: 0, same: 0, unstorable: 0, localOnly: []
+      };
+      if (direction === "cloud-to-local" ? cloud.length === 0 : cloud.length > 0) return preview;
+      const local = await this.options.scanner.scan({
+        cache: this.buildScanCache(),
+        onProgress: (scanned, total) => this.progress.setScanProgress(scanned, total)
+      });
+      this.previewedFiles = local;
+      preview.localFiles = Object.keys(local).length;
+      preview.upload = Object.keys(local).filter((path) => isSafeVaultPath(path)).length;
+      for (const remote of cloud) {
+        const mine = local[remote.path];
+        if (mine) preview.common += 1;
+        if (mine && remote.hash && mine.hash === remote.hash) preview.same += 1;
+        else if (unstorableReason(remote.path)) preview.unstorable += 1;
+        else if (mine) preview.replace += 1;
+        else preview.download += 1;
+      }
+      const inCloud = new Set(cloud.map((remote) => remote.path));
+      preview.localOnly = Object.keys(local).filter((path) => !inCloud.has(path)).sort();
+      const smaller = Math.min(preview.cloudFiles, preview.localFiles);
+      preview.looksLikeAnotherVault = smaller >= MIN_FILES_TO_COMPARE && preview.common < smaller / 10;
+      return preview;
+    } catch (error) {
+      runError = explainError(error);
+      throw error;
+    } finally {
+      this.progress.end(runError);
+    }
   }
 
   private isExcluded(path: string): boolean {
@@ -586,7 +627,7 @@ export class SyncEngine {
     // (A limit of 100 % is the user's way of saying “never ask”.)
     const emptied = this.options.getMaxDeletionPercent() < 100 && plan.some((item) => item.direction === "remote") && known.every((path) => !local[path]);
     if (!emptied && (plan.length <= 5 || percent <= this.options.getMaxDeletionPercent())) return true;
-    this.progress.setDetail("Waiting for you to review the planned deletions…");
+    this.progress.setDetail(t("waitingForYouToReviewThe"));
     const allowed = await new Promise<PlannedDeletion[] | null>((resolve) => {
       new LargeDeletionModal(this.options.app, plan, percent, resolve).open();
     });
@@ -667,7 +708,7 @@ export class SyncEngine {
     if (!this.options.getBackupEnabled() || run.backup?.has(path)) return;
     if (run.driveFull && routine) return;
     let source: BackupFileSource | undefined;
-    let problem = run.driveFull ? errorText(run.driveFull) : "";
+    let problem = run.driveFull ? explainError(run.driveFull) : "";
     try {
       source = await load();
       if (!source) return;
@@ -679,12 +720,12 @@ export class SyncEngine {
     } catch (error) {
       if (strict || !source || googleErrorKind(error) === "auth" || isNetworkError(error)) throw error;
       if (googleErrorKind(error) === "full") run.driveFull = error as Error;
-      problem = errorText(error);
+      problem = explainError(error);
     }
     await this.log("sync-engine-backup-failed", { path, error: problem });
     if (routine) return;
     await this.writeLocal(`${conflictBackupRoot(timestampPath(new Date()), path)}/before${isLikelyText(path) ? ".md" : ".bin"}`, source.content);
-    this.showOnce("backup", `Google Drive sync: the backup copy could not be saved to Google Drive (${problem}) It was kept in this vault's hidden folder “.sync/backups” instead.`);
+    this.showOnce("backup", t("googleDriveSyncTheBackupCopy", { problem }));
   }
 
   private openBackup(state: RemoteState, label?: string): BackupWriter {
@@ -699,7 +740,7 @@ export class SyncEngine {
 
   private async keepRemoteCopy(run: Run, path: string, remote: RemoteFileMeta, routine = false, strict = false): Promise<void> {
     if (!this.options.getBackupEnabled() || run.backup?.has(path)) return;
-    this.progress.start(path, "backup", "Keeping the cloud version before changing it");
+    this.progress.start(path, "backup", t("keepingTheCloudVersionBeforeChanging"));
     try {
       await this.keepCopy(run, path, async () => {
         try {
@@ -716,9 +757,9 @@ export class SyncEngine {
         this.progress.finish(path, "skipped");
         throw error;
       }
-      this.progress.finish(path, "error", errorText(error));
+      this.progress.finish(path, "error", explainError(error));
       if (!routine || googleErrorKind(error) === "auth" || isNetworkError(error)) throw error;
-      await this.log("sync-engine-backup-failed", { path, error: errorText(error) });
+      await this.log("sync-engine-backup-failed", { path, error: rawError(error) });
       return;
     }
     this.progress.finish(path);
@@ -741,15 +782,15 @@ export class SyncEngine {
   /** Lists this run's safety copies as one backup. */
   private async finishBackup(run: Run): Promise<void> {
     if (!this.options.getBackupEnabled() || (!run.backup && run.deletedPaths.length === 0)) return;
-    this.progress.setStage("backup", "Saving a backup copy to Google Drive…");
+    this.progress.setStage("backup", t("savingABackupCopyToGoogle"));
     try {
       await (run.backup ?? this.openBackup(run.state)).finish(run.deletedPaths);
       this.shownNotices.delete("backup-list");
     } catch (error) {
       if (googleErrorKind(error) === "auth" || isNetworkError(error)) throw error;
       // The copies themselves are on Drive; only their list is missing.
-      await this.log("sync-engine-backup-failed", { error: errorText(error) });
-      this.showOnce("backup-list", `Google Drive sync: the backup list could not be saved (${errorText(error)}) The copies are in the folder “.obsidian-sync-backups” on Google Drive.`);
+      await this.log("sync-engine-backup-failed", { error: rawError(error) });
+      this.showOnce("backup-list", t("googleDriveSyncTheBackupList", { error: explainError(error) }));
     }
   }
 
@@ -827,7 +868,7 @@ export class SyncEngine {
         skipped: countSkipReasons(result.skipped)
       });
       const imported = result.added.length + result.updated.length;
-      if (imported > 0) new Notice(`Drive Vault Sync: imported ${imported} file(s) added outside Obsidian.`);
+      if (imported > 0) new Notice(t("driveVaultSyncImportedAddedOutside", { imported }));
       return incomplete ? undefined : startedAt;
     } catch (error) {
       await this.log("sync-engine-external-scan-failed", { error: error instanceof Error ? error.message : String(error) });
@@ -867,7 +908,7 @@ export class SyncEngine {
           });
         }
         if (result.trashed) {
-          new Notice(`Drive Vault Sync: moved ${result.trashed} older cop${result.trashed === 1 ? "y" : "ies"} of ${result.paths.length} note${result.paths.length === 1 ? "" : "s"} to the Google Drive trash.`);
+          new Notice(t("driveVaultSyncMovedOlderOf", { trashed: result.trashed, count: result.paths.length }));
         }
       } catch (error) {
         await this.log("sync-engine-older-copies-failed", { error: error instanceof Error ? error.message : String(error) });
@@ -888,9 +929,9 @@ export class SyncEngine {
     }
     await this.log(logEvent, { count: failures.length, files: failures });
     const shown = failures.slice(0, 8).map((item) => `• ${item.path}: ${item.error}`).join("\n");
-    const more = failures.length > 8 ? `\n…and ${failures.length - 8} more (see the failed files list)` : "";
+    const more = failures.length > 8 ? t("andMoreSeeTheFailedFiles", { value: failures.length - 8 }) : "";
     if (always) this.shownNotices.delete("failures");
-    this.showOnce("failures", `Google Drive sync: ${failures.length} file${failures.length === 1 ? "" : "s"} failed to transfer:\n${shown}${more}`);
+    this.showOnce("failures", t("googleDriveSyncFailedToTransfer", { count: failures.length, shown, more }));
   }
 
   private newRun(state: RemoteState, counters: SyncCounters): Run {
@@ -903,11 +944,11 @@ export class SyncEngine {
    * @param firstSync True for the first upload of a vault: then an existing cloud copy is never replaced.
    */
   async resetCloudFromLocal({ firstSync = false } = {}): Promise<SyncSummary> {
-    if (this.running) throw new Error("Google Drive sync is already running.");
+    if (this.running) throw new Error(t("googleDriveSyncIsAlreadyRunning"));
     this.running = true;
     const startedAt = Date.now();
     const counters = newCounters();
-    const title = firstSync ? "Upload this vault to Google Drive" : "Replace the cloud copy with this vault";
+    const title = firstSync ? t("uploadThisVaultToGoogleDrive") : t("replaceTheCloudCopyWithThis2");
     this.progress.begin(title, ["scanning", "remote", "backup", "transferring", "saving"]);
     let runError: string | undefined;
     try {
@@ -915,25 +956,26 @@ export class SyncEngine {
         cache: this.buildScanCache(),
         onProgress: (scanned, total) => this.progress.setScanProgress(scanned, total)
       });
-      this.progress.setStage("remote", "Reading the cloud index from Google Drive…");
+      this.progress.setStage("remote", t("readingTheCloudIndexFromGoogle"));
       const state = await this.options.provider.prepare();
       const run = this.newRun(state, counters);
       const live = Object.values(state.manifest.files).filter((remote) => !remote.deleted);
       if (firstSync && live.length > 0) {
-        throw new Error(`Google Drive already holds ${live.length} file${live.length === 1 ? "" : "s"} of a synced vault in “${this.options.getRemoteFolderName()}”. Nothing was uploaded or changed. To get them on this device choose “Download”; for a separate vault set a different Google Drive folder name first.`);
+        throw new Error(t("googleDriveAlreadyHoldsOfA", { count: live.length, remoteFolderName: this.options.getRemoteFolderName() }));
       }
       if (live.length > 0) await this.replaceCloud(local, live, run);
       else await this.fillCloud(local, run);
-      new Notice(live.length > 0 ? "Google Drive was reset from this vault." : "This vault was uploaded to Google Drive.");
+      new Notice(live.length > 0 ? t("googleDriveWasResetFromThis") : t("thisVaultWasUploadedToGoogle"));
       const failures = [...run.failures].map(([path, error]) => ({ path, error }));
       counters.errors = failures.length;
       await this.reportFailedTransfers(failures, "reset-cloud-from-local-summary");
       await this.options.persistFailures?.(failures, Object.keys(local), "reset-cloud-from-local");
       return this.summary(startedAt, counters, "reset-cloud-from-local");
     } catch (error) {
-      runError = errorText(error);
+      runError = explainError(error);
       throw error;
     } finally {
+      this.previewedFiles = undefined;
       this.running = false;
       this.progress.end(runError);
     }
@@ -942,7 +984,7 @@ export class SyncEngine {
   /** First upload into an empty folder. Repeating it after a failure continues with what already arrived. */
   private async fillCloud(local: Record<string, LocalFileMeta>, run: Run): Promise<void> {
     const paths = Object.keys(local).filter((path) => isSafeVaultPath(path));
-    this.progress.setStage("transferring", "Uploading this vault…", paths.length);
+    this.progress.setStage("transferring", t("uploadingThisVault"), paths.length);
     this.progress.growTotalBy(paths.length);
     for (const path of paths) {
       try {
@@ -953,7 +995,7 @@ export class SyncEngine {
         this.assertSpace(run);
       }
     }
-    this.progress.setStage("saving", "Saving the new cloud index…");
+    this.progress.setStage("saving", t("savingTheNewCloudIndex"));
     await this.saveRun(run, createLocalManifest(this.options.getDeviceId()));
   }
 
@@ -964,16 +1006,16 @@ export class SyncEngine {
     const created: string[] = [];
     let saving = false;
     try {
-      if (paths.length === 0) throw new Error("This vault has no files.");
-      this.progress.setDetail("Saving a snapshot of the current cloud index…");
+      if (paths.length === 0) throw new Error(t("thisVaultHasNoFiles"));
+      this.progress.setDetail(t("savingASnapshotOfTheCurrent"));
       await drive.createManifestSnapshot(state, this.options.getDeviceId(), this.options.getDeviceName());
-      this.progress.setStage("backup", "Backing up the cloud files that will change…");
+      this.progress.setStage("backup", t("backingUpTheCloudFilesThat"));
       const outdated = live.filter((remote) => local[remote.path]?.hash !== remote.hash && !this.isExcluded(remote.path));
       this.progress.growTotalBy(outdated.length + paths.length);
       for (const remote of outdated) await this.keepRemoteCopy(run, remote.path, remote, false, true);
       await run.backup?.finish(outdated.filter((remote) => !local[remote.path]).map((remote) => remote.path));
 
-      this.progress.setStage("transferring", "Uploading this vault…");
+      this.progress.setStage("transferring", t("uploadingThisVault"));
       const files = { ...state.manifest.files };
       for (const path of paths) {
         const current = files[path];
@@ -1009,15 +1051,15 @@ export class SyncEngine {
       // Other devices recognise the change by this id and stop instead of mixing two vaults.
       const related = live.filter((remote) => local[remote.path]).length >= live.length / 2;
       state.manifest = { ...state.manifest, files, command: undefined, ...(related ? {} : { vaultId: `${this.options.getVaultId()}-${Date.now()}` }) };
-      this.progress.setStage("saving", "Saving the new cloud index…");
+      this.progress.setStage("saving", t("savingTheNewCloudIndex"));
       saving = true;
       await this.saveRun(run, createLocalManifest(this.options.getDeviceId()));
     } catch (error) {
-      await this.log("reset-cloud-from-local-failed", { error: errorText(error) });
+      await this.log("reset-cloud-from-local-failed", { error: rawError(error) });
       if (!saving || !await this.cloudUses(created)) {
         for (const id of created) await drive.trashFile(id).catch(() => undefined);
       }
-      throw new Error(`Nothing was replaced on Google Drive: ${errorText(error)}`);
+      throw new Error(t("nothingWasReplacedOnGoogleDrive", { error: explainError(error) }));
     }
     // The old versions are no longer needed; the Google Drive trash keeps them for 30 days.
     const used = new Set(Object.values(state.manifest.files).filter((file) => !file.deleted).map((file) => file.driveFileId));
@@ -1037,45 +1079,57 @@ export class SyncEngine {
     }
   }
 
-  async resetLocalFromCloud(keepLocalPaths: string[]): Promise<SyncSummary> {
-    if (this.running) throw new Error("Google Drive sync is already running.");
+  /**
+   * @param keepLocalPaths Local-only files to keep and upload.
+   * @param trashLocalPaths Local-only files the user agreed to lose. With this list, any other local-only file is kept:
+   * it appeared after the question was asked. Without it, everything that is not in `keepLocalPaths` goes to the trash.
+   */
+  async resetLocalFromCloud(keepLocalPaths: string[], trashLocalPaths?: string[]): Promise<SyncSummary> {
+    if (this.running) throw new Error(t("googleDriveSyncIsAlreadyRunning"));
     this.running = true;
     const startedAt = Date.now();
     const counters = newCounters();
-    this.progress.begin("Replace this vault with the cloud copy", ["scanning", "remote", "backup", "transferring", "saving"]);
+    this.progress.begin(t("replaceThisVaultWithTheCloud2"), ["scanning", "remote", "backup", "transferring", "saving"]);
     let runError: string | undefined;
     try {
       const local = await this.options.scanner.scan({
         cache: this.buildScanCache(),
         onProgress: (scanned, total) => this.progress.setScanProgress(scanned, total)
       });
-      this.progress.setStage("remote", "Reading the cloud index from Google Drive…");
+      this.progress.setStage("remote", t("readingTheCloudIndexFromGoogle"));
       const state = await this.options.provider.prepare();
       const run = this.newRun(state, counters);
       const listActive = () => Object.values(state.manifest.files).filter((remote) => !remote.deleted && isSafeVaultPath(remote.path) && !this.isExcluded(remote.path));
       if (listActive().length === 0) {
-        throw new Error("There is no synced vault in this Google Drive folder yet. Nothing was changed. Check the Google account and the folder name, or choose “Upload” to start with this vault.");
+        throw new Error(t("thereIsNoSyncedVaultIn"));
       }
       const keep = new Set(keepLocalPaths);
+      if (trashLocalPaths) {
+        const agreed = new Set(trashLocalPaths);
+        for (const path of Object.keys(local)) {
+          const remote = state.manifest.files[path];
+          if ((!remote || remote.deleted) && !agreed.has(path)) keep.add(path);
+        }
+      }
       // Only back up local files that the reset would actually overwrite or delete.
       const atRisk = Object.keys(local).filter((path) => {
         const remote = state.manifest.files[path];
         return !remote || remote.deleted ? !keep.has(path) : remote.hash !== local[path].hash;
       });
       if (this.options.getBackupEnabled() && atRisk.length > 0) {
-        this.progress.setStage("backup", "Backing up local files that will be overwritten…");
+        this.progress.setStage("backup", t("backingUpLocalFilesThatWill"));
         this.progress.growTotalBy(atRisk.length);
         try {
           for (const path of atRisk) {
-            this.progress.start(path, "backup", "Reading the local version");
+            this.progress.start(path, "backup", t("readingTheLocalVersion"));
             await this.keepLocalCopy(run, path, local[path], { strict: true });
             this.progress.finish(path);
           }
           await run.backup?.finish([]);
           await this.options.provider.save(); // the backup must be listed before anything here changes
         } catch (error) {
-          await this.log("reset-local-from-cloud-backup-failed", { error: errorText(error) });
-          throw new Error(`Nothing was changed in this vault, because its files could not be backed up first: ${errorText(error)}`);
+          await this.log("reset-local-from-cloud-backup-failed", { error: rawError(error) });
+          throw new Error(t("nothingWasChangedInThisVault", { error: explainError(error) }));
         }
         run.backup = undefined;
       }
@@ -1086,8 +1140,8 @@ export class SyncEngine {
       let keptCount = 0;
       await this.log("reset-local-from-cloud-plan", { cloudFiles: active.length, alreadyUpToDate: upToDate.size, toDownload: active.length - upToDate.size });
       const localOnly = atRisk.filter((path) => !state.manifest.files[path] || state.manifest.files[path].deleted);
-      this.progress.growTotalBy(active.length - upToDate.size + keepLocalPaths.length + localOnly.length);
-      this.progress.setStage("transferring", "Downloading the cloud copy…");
+      this.progress.growTotalBy(active.length - upToDate.size + keep.size + localOnly.length);
+      this.progress.setStage("transferring", t("downloadingTheCloudCopy"));
       for (const path of localOnly) await this.safeLocalDelete(path, run);
       for (const remote of recentFirstMetas(active, Date.now(), this.recentFirstDays())) {
         const { path } = remote;
@@ -1108,7 +1162,7 @@ export class SyncEngine {
         }
       }
       if (keep.size > 0) {
-        this.progress.setDetail("Uploading the local-only files you chose to keep…");
+        this.progress.setDetail(t("uploadingTheLocalOnlyFilesYou"));
         const afterDownload = await this.options.scanner.scan();
         for (const path of keep) {
           const meta = afterDownload[path];
@@ -1122,23 +1176,24 @@ export class SyncEngine {
           }
         }
       }
-      this.progress.setStage("saving", "Saving the sync index…");
+      this.progress.setStage("saving", t("savingTheSyncIndex"));
       await this.saveRun(run, createLocalManifest(this.options.getDeviceId()));
       const { command } = state.manifest;
       if (command) await this.markCommandApplied(command.id);
       await this.log("reset-local-from-cloud-kept", { alreadyUpToDate: keptCount, downloaded: counters.downloads });
       new Notice(keptCount > 0
-        ? `Google Drive: ${counters.downloads} downloaded, ${keptCount} were already up to date.`
-        : "This vault was reset from Google Drive.");
+        ? t("googleDriveDownloadedWereAlreadyUp", { downloads: counters.downloads, keptCount })
+        : t("thisVaultWasResetFromGoogle"));
       const failures = [...run.failures].map(([path, error]) => ({ path, error }));
       counters.errors = failures.length;
       await this.reportFailedTransfers(failures, "reset-local-from-cloud-summary");
-      await this.options.persistFailures?.(failures, [...active.map((remote) => remote.path), ...keepLocalPaths], "reset-local-from-cloud");
+      await this.options.persistFailures?.(failures, [...active.map((remote) => remote.path), ...keep], "reset-local-from-cloud");
       return this.summary(startedAt, counters, "reset-local-from-cloud");
     } catch (error) {
-      runError = errorText(error);
+      runError = explainError(error);
       throw error;
     } finally {
+      this.previewedFiles = undefined;
       this.running = false;
       this.progress.end(runError);
     }
@@ -1157,21 +1212,21 @@ export class SyncEngine {
   }
 
   async listLocalOnlyPaths(): Promise<string[]> {
-    this.progress.begin("Find files that exist only on this device", ["scanning", "remote"]);
+    this.progress.begin(t("findFilesThatExistOnlyOn"), ["scanning", "remote"]);
     let runError: string | undefined;
     try {
       const local = await this.options.scanner.scan({
         cache: this.buildScanCache(),
         onProgress: (scanned, total) => this.progress.setScanProgress(scanned, total)
       });
-      this.progress.setStage("remote", "Reading the cloud index from Google Drive…");
+      this.progress.setStage("remote", t("readingTheCloudIndexFromGoogle"));
       const state = await this.options.drive.loadRemoteState(this.options.getRemoteFolderName(), this.options.getVaultId());
       return Object.keys(local).filter((path) => {
         const remote = state.manifest.files[path];
         return !remote || remote.deleted;
       }).sort();
     } catch (error) {
-      runError = error instanceof Error ? error.message : String(error);
+      runError = explainError(error);
       throw error;
     } finally {
       this.progress.end(runError);
@@ -1179,18 +1234,18 @@ export class SyncEngine {
   }
 
   async createManualBackup(label: string): Promise<void> {
-    if (this.running) throw new Error("Google Drive sync is already running.");
+    if (this.running) throw new Error(t("googleDriveSyncIsAlreadyRunning"));
     this.running = true;
-    this.progress.begin(`Manual backup “${label}”`, ["scanning", "remote", "backup", "saving"]);
+    this.progress.begin(t("manualBackup", { label }), ["scanning", "remote", "backup", "saving"]);
     let runError: string | undefined;
     try {
       const local = await this.options.scanner.scan({
         cache: this.buildScanCache(),
         onProgress: (scanned, total) => this.progress.setScanProgress(scanned, total)
       });
-      this.progress.setStage("remote", "Reading the cloud index from Google Drive…");
+      this.progress.setStage("remote", t("readingTheCloudIndexFromGoogle"));
       const state = await this.options.drive.loadRemoteState(this.options.getRemoteFolderName(), this.options.getVaultId());
-      this.progress.setStage("backup", "Uploading a full copy of this vault…");
+      this.progress.setStage("backup", t("uploadingAFullCopyOfThis"));
       this.progress.growTotalBy(Object.keys(local).length);
       const backup = this.openBackup(state, label);
       for (const [path, meta] of Object.entries(local)) {
@@ -1200,10 +1255,10 @@ export class SyncEngine {
         this.progress.markDone(path, "backup");
       }
       await backup.finish([]);
-      this.progress.setStage("saving", "Saving the backup list…");
+      this.progress.setStage("saving", t("savingTheBackupList"));
       await this.options.drive.saveManifest(state);
     } catch (error) {
-      runError = errorText(error);
+      runError = explainError(error);
       throw error;
     } finally {
       this.running = false;
@@ -1212,32 +1267,32 @@ export class SyncEngine {
   }
 
   async restoreFromBackup(backupFileId: string): Promise<void> {
-    await this.restore("Restore from backup", backupFileId);
+    await this.restore(t("restoreFromBackup"), backupFileId);
   }
 
   async restoreFileFromBackup(backupFileId: string, path: string): Promise<void> {
-    await this.restore("Restore one file from backup", backupFileId, path);
+    await this.restore(t("restoreOneFileFromBackup"), backupFileId, path);
   }
 
   /** Brings back one file or all files of a backup. The versions they replace are backed up first; other files stay. */
   private async restore(title: string, backupFileId: string, onlyPath?: string): Promise<void> {
-    if (this.running) throw new Error("Google Drive sync is already running.");
+    if (this.running) throw new Error(t("googleDriveSyncIsAlreadyRunning"));
     this.running = true;
     this.progress.begin(title, ["remote", "transferring", "saving"]);
     let runError: string | undefined;
     try {
-      this.progress.setStage("remote", "Reading the backup contents…");
+      this.progress.setStage("remote", t("readingTheBackupContents"));
       const data = await this.options.drive.loadBackupData(backupFileId);
       const entries = Object.entries(data.changedFiles ?? {}).filter(([path]) => onlyPath === undefined || path === onlyPath);
-      if (onlyPath !== undefined && entries.length === 0) throw new Error("This file is not available in the selected backup.");
+      if (onlyPath !== undefined && entries.length === 0) throw new Error(t("thisFileIsNotAvailableIn"));
       const run = this.newRun(await this.options.provider.prepare(), newCounters());
       run.index = { ...this.options.getIndex() };
       const localManifest = this.currentLocalManifest(run.index);
       run.records = localManifest.records;
-      this.progress.setStage("transferring", "Restoring files…", entries.length);
+      this.progress.setStage("transferring", t("restoringFiles"), entries.length);
       this.progress.growTotalBy(entries.length);
       for (const [path, entry] of entries) {
-        this.progress.start(path, "download", "From backup");
+        this.progress.start(path, "download", t("fromBackup"));
         try {
           await this.restorePath(path, entry, run);
           run.offline = 0;
@@ -1246,17 +1301,17 @@ export class SyncEngine {
           await this.handlePathError(path, error, run, "download");
         }
       }
-      this.progress.setStage("saving", "Saving the sync state…");
+      this.progress.setStage("saving", t("savingTheSyncState"));
       await this.finishBackup(run);
       await this.saveRun(run, localManifest);
       const failures = [...run.failures].map(([path, error]) => ({ path, error }));
       if (failures.length === 0) return;
       await this.reportFailedTransfers(failures, "restore-summary");
       throw new Error(failures.length === entries.length
-        ? `Nothing could be restored: ${failures[0].error}`
-        : `${entries.length - failures.length} of ${entries.length} files were restored; ${failures.length} could not be: ${failures.map((item) => item.path).slice(0, 5).join(", ")}`);
+        ? t("nothingCouldBeRestored", { error: failures[0].error })
+        : t("ofFilesWereRestoredCouldNot", { count: entries.length - failures.length, count2: entries.length, count3: failures.length, list: failures.map((item) => item.path).slice(0, 5).join(", ") }));
     } catch (error) {
-      runError = errorText(error);
+      runError = explainError(error);
       throw error;
     } finally {
       this.running = false;
@@ -1265,14 +1320,14 @@ export class SyncEngine {
   }
 
   private async restorePath(path: string, entry: BackupFileEntry, run: Run): Promise<void> {
-    if (!isSafeVaultPath(path)) throw new Error("This file name is not allowed in a vault.");
+    if (!isSafeVaultPath(path)) throw new Error(t("thisFileNameIsNotAllowed"));
     const reason = unstorableReason(path);
     if (reason) throw new Error(reason);
     const bytes = await this.options.drive.downloadFile(entry.driveFileId, entry.size);
     const hash = await sha256Hex(bytes);
     // Backups made by versions up to 1.3.4 describe text after decoding.
     if (hash !== entry.hash && !(isLikelyText(path) && await sha256Hex(new TextDecoder().decode(bytes)) === entry.hash)) {
-      throw new Error("The backup copy is damaged or arrived incomplete.");
+      throw new Error(t("theBackupCopyIsDamagedOr"));
     }
     const remote = run.state.manifest.files[path];
     const live = remote && !remote.deleted ? remote : undefined;
@@ -1305,6 +1360,10 @@ export class SyncEngine {
   private buildScanCache(): Record<string, ScanCacheEntry> {
     const manifest = this.options.getLocalManifest();
     const cache: Record<string, ScanCacheEntry> = {};
+    // Read a moment ago for the preview; a file saved since then has another time and is read again.
+    for (const [path, { mtime, size, hash }] of Object.entries(this.previewedFiles ?? {})) {
+      if (mtime !== undefined) cache[path] = { mtime, size, hash };
+    }
     if (!manifest) return cache;
     for (const record of Object.values(manifest.records)) {
       if (record.deleted) continue;
@@ -1373,9 +1432,9 @@ export class SyncEngine {
         if (records[path]) records[target] = { ...records[path], path: target };
         index[path] = { ...(index[path] ?? this.emptyEntry(path)), deleted: true };
         updateRecordFromSync(records, path, undefined, files[path], this.options.getDeviceId(), true);
-        this.progress.note(target, "rename", "done", `Moved from ${path}`);
+        this.progress.note(target, "rename", "done", t("movedFrom", { path }));
       } catch (error) {
-        await this.log("sync-engine-case-rename-failed", { path, error: errorText(error) });
+        await this.log("sync-engine-case-rename-failed", { path, error: rawError(error) });
       }
     }
     return renamed;
@@ -1407,14 +1466,14 @@ export class SyncEngine {
     for (const { newPath, source } of pairs) {
       if (!source || await this.existsOnDisk(source.path)) continue;
       const oldPath = source.path;
-      this.progress.start(newPath, "rename", `Moved from ${oldPath}`);
+      this.progress.start(newPath, "rename", t("movedFrom2", { oldPath }));
       try {
         await this.options.provider.rename(oldPath, newPath);
       } catch (error) {
-        this.progress.finish(newPath, "error", errorText(error));
+        this.progress.finish(newPath, "error", explainError(error));
         if (googleErrorKind(error) === "auth" || isNetworkError(error)) throw error;
         // Without the move the file is uploaded under its new name and deleted under the old one.
-        await this.log("sync-engine-rename-failed", { path: newPath, error: errorText(error) });
+        await this.log("sync-engine-rename-failed", { path: newPath, error: rawError(error) });
         continue;
       }
       this.progress.finish(newPath);
@@ -1438,7 +1497,7 @@ export class SyncEngine {
     try {
       await this.options.provider.upload(localFile);
     } catch (error) {
-      this.progress.finish(path, "error", errorText(error));
+      this.progress.finish(path, "error", explainError(error));
       if (isNetworkError(error)) await this.options.offlineQueue.enqueue("upload", path);
       throw error;
     }
@@ -1468,7 +1527,7 @@ export class SyncEngine {
         this.progress.finish(path, "skipped", error.message);
         throw error;
       }
-      this.progress.finish(path, "error", errorText(error));
+      this.progress.finish(path, "error", explainError(error));
       throw error;
     }
     this.progress.finish(path);
@@ -1494,7 +1553,7 @@ export class SyncEngine {
       path, localHash: localMeta.hash, deletedBy: remoteMeta.deviceName ?? remoteMeta.deviceId, deletedAt
     });
     const choice = await showRemoteDeleteConflictModal(
-      this.options.app, path, remoteMeta.deviceName ?? remoteMeta.deviceId ?? "another device", deletedAt
+      this.options.app, path, remoteMeta.deviceName ?? remoteMeta.deviceId ?? t("anotherDevice"), deletedAt
     );
     await this.log("sync-engine-delete-conflict-answer", { path, choice });
     if (choice === "keep-local") {
@@ -1508,7 +1567,7 @@ export class SyncEngine {
       run.deletedPaths.push(path);
       return;
     }
-    this.progress.note(path, "conflict", "skipped", "Deleted on another device — skipped for now");
+    this.progress.note(path, "conflict", "skipped", t("deletedOnAnotherDeviceSkippedFor"));
     run.counters.conflicts += 1;
     run.handled.add(path);
   }
@@ -1561,7 +1620,7 @@ export class SyncEngine {
       path,
       localText: localContent,
       remoteText: remoteContent,
-      deviceName: remoteMeta.deviceName ?? remoteMeta.deviceId ?? "Unknown device",
+      deviceName: remoteMeta.deviceName ?? remoteMeta.deviceId ?? t("anotherDevice"),
       modifiedAt: remoteMeta.mtime ?? remoteMeta.updatedAt ?? null,
       changeCount: baseText === undefined ? 2 : countChangedLines(baseText, localContent) + countChangedLines(baseText, remoteContent)
     });
@@ -1665,7 +1724,7 @@ export class SyncEngine {
       await this.assertSafeToOverwrite(path, localHash);
       await this.writeLocal(path, mergedText);
     }
-    this.progress.note(path, "merge", "done", "Edits from both devices were combined");
+    this.progress.note(path, "merge", "done", t("editsFromBothDevicesWereCombined"));
     await this.log("sync-engine-conflict-auto-merged", { path, status: merged.status });
     await this.uploadLocal(path, { ...localMeta, hash, size: byteSize(mergedText), mtime: this.modifiedTime(path) }, run);
     return true;
@@ -1690,7 +1749,7 @@ export class SyncEngine {
     await this.assertSafeToOverwrite(path, localHash);
     await this.writeLocal(path, remoteFile.content);
     await this.recordDownloaded(path, files[path], remoteFile.content, run);
-    this.progress.note(path, "conflict", "done", `Kept both versions — your copy is “${baseName(copyPath)}”`);
+    this.progress.note(path, "conflict", "done", t("keptBothVersionsYourCopyIs", { baseName: baseName(copyPath) }));
     run.counters.downloads += 1;
     await this.uploadLocal(copyPath, {
       ...localMeta, path: copyPath, hash: localHash, size: byteSize(localContent), mtime: this.modifiedTime(copyPath)
@@ -1716,7 +1775,7 @@ export class SyncEngine {
         // Always the trash the user chose in Obsidian. If it refuses, the file stays and the sync reports it.
         await this.options.app.fileManager.trashFile(file);
       } catch (error) {
-        this.progress.finish(path, "error", errorText(error));
+        this.progress.finish(path, "error", explainError(error));
         throw error;
       }
       this.progress.finish(path);
@@ -1876,7 +1935,8 @@ function newCounters(): SyncCounters {
   return { uploads: 0, downloads: 0, localDeletes: 0, remoteDeletes: 0, conflicts: 0, errors: 0, deferred: 0 };
 }
 
-function errorText(error: unknown): string {
+/** The untouched message, for the log. */
+function rawError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 

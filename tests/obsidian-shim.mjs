@@ -56,6 +56,8 @@ export class Plugin {
 
 export class PluginSettingTab {}
 export const moment = Object.assign(() => ({ format: () => "" }), { locale: () => "en" });
+export const language = { current: "en" };
+export const getLanguage = () => language.current;
 export function setIcon() {}
 
 /** Tests that need Google replace `network.request`; everything else stays offline. */

@@ -35,6 +35,7 @@ export function redactReport(text: string, known: KnownNames): string {
     for (const name of names) result = result.split(name).join("[name]");
     return result
       .replace(/“[^”]*”/g, "“[name]”")
+      .replace(/«[^»]*»/g, "«[name]»")
       .replace(/(file not found: |create folder: |collision: |writing ")(?!\[file \d+\])[^\n]*/gi, "$1[name]")
       .replace(/(?:[a-z]:\\|file:\/\/|\/(?:Users|home|storage|var|private|data|mnt|Volumes)\/)[^"'\n)]*/gi, "[folder]")
       .replace(/[^\s"'()[\]]+\.(?:md|canvas|base|pdf|docx?|xlsx?|png|jpe?g|gif|webp|svg|mp3|m4a|mp4|txt|csv)\b/gi, "[name]");

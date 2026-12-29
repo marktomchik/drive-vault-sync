@@ -28,6 +28,8 @@ const context = await esbuild.context({
   ],
   format: "cjs",
   target: "es2018",
+  // Keeps Ukrainian letters as they are instead of six-character escapes.
+  charset: "utf8",
   logLevel: "info",
   sourcemap: prod ? false : "inline",
   treeShaking: true,

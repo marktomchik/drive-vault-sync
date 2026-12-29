@@ -22,7 +22,7 @@ const SCAN_OVERLAP_MS = 2 * 60 * 1000;
 const MAX_FOLDER_DEPTH = 64;
 /** Google Docs, Sheets, folders, shortcuts...: they have no downloadable content. */
 const GOOGLE_APPS_MIME_PREFIX = "application/vnd.google-apps.";
-const EXTERNAL_DEVICE_NAME = "Google Drive (added by another app)";
+export const EXTERNAL_DEVICE_NAME = "Google Drive (added by another app)";
 /** Very fresh copies are left alone: another device may be about to point the index at them. */
 const DEDUPE_GRACE_MS = 2 * 60 * 1000;
 

@@ -1,4 +1,5 @@
 import { requestUrl, RequestUrlParam, RequestUrlResponse } from "obsidian";
+import { t } from "./strings";
 
 const REQUEST_RETRY_COUNT = 3;
 const REQUEST_RETRY_DELAY_MS = 1000;
@@ -41,7 +42,7 @@ export async function requestGoogleUrl(options: RequestUrlParam, limits: GoogleR
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise((resolve, reject) => {
     // No status on purpose: a timeout has already been retried here and must not be retried again by the queue.
-    const timer = window.setTimeout(() => reject(new Error(`Google Drive request timed out after ${Math.round(ms / 1000)} seconds.`)), ms);
+    const timer = window.setTimeout(() => reject(new ConnectionError(t("googleDriveRequestTimedOutAfter", { seconds: Math.round(ms / 1000) }), true)), ms);
     promise.then(
       (value) => { window.clearTimeout(timer); resolve(value); },
       (error) => { window.clearTimeout(timer); reject(error instanceof Error ? error : new Error(String(error))); }
@@ -59,8 +60,16 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
  */
 export type GoogleErrorKind = "full" | "auth" | "rate" | "access" | "missing" | "other";
 
+/** Google could not be reached or did not answer in time; the message may be in any language. */
+export class ConnectionError extends Error {
+  constructor(message: string, readonly timedOut = false) {
+    super(message);
+    this.name = "ConnectionError";
+  }
+}
+
 export class GoogleApiError extends Error {
-  constructor(message: string, readonly kind: GoogleErrorKind, readonly status: number, readonly reason?: string) {
+  constructor(message: string, readonly kind: GoogleErrorKind, readonly status: number, readonly reason?: string, readonly action?: string) {
     super(message);
     this.name = "GoogleApiError";
   }
@@ -73,21 +82,24 @@ export function googleApiError(response: Pick<RequestUrlResponse, "status" | "js
   const { status } = response;
   const reason = errorReason(response);
   if (reason === "storageQuotaExceeded" || status === 507) {
-    return new GoogleApiError("Google Drive is full. Free up space (also empty the Google Drive trash), then sync again.", "full", status, reason);
+    return new GoogleApiError(t("googleDriveIsFullFreeUp"), "full", status, reason, action);
   }
   if (status === 401) return signInError(reason);
+  if (reason === "accessNotConfigured" || reason === "SERVICE_DISABLED") {
+    return new GoogleApiError(t("googleDriveIsNotSwitchedOn"), "access", status, reason, action);
+  }
   if (status === 429 || (status === 403 && (reason === undefined || RATE_REASONS.has(reason)))) {
-    return new GoogleApiError(`Google Drive is receiving too many requests right now (${action}). The next sync will try again.`, "rate", status, reason);
+    return new GoogleApiError(t("googleDriveIsReceivingTooMany"), "rate", status, reason, action);
   }
   if (status === 403) {
-    return new GoogleApiError(`Google Drive did not allow this (${action}: ${reason}).`, "access", status, reason);
+    return new GoogleApiError(t("googleDriveDidNotAllowThis", { reason }), "access", status, reason, action);
   }
-  if (status === 404) return new GoogleApiError(`The file is no longer on Google Drive (${action}).`, "missing", status, reason);
-  return new GoogleApiError(`Google Drive answered with error ${status} (${action}).`, "other", status, reason);
+  if (status === 404) return new GoogleApiError(t("theFileIsNoLongerOn"), "missing", status, reason, action);
+  return new GoogleApiError(t("googleDriveHasAProblemRight", { status }), "other", status, reason, action);
 }
 
 export function signInError(reason?: string): GoogleApiError {
-  return new GoogleApiError("Google no longer accepts this sign-in. Open the plugin settings and sign in again.", "auth", 401, reason);
+  return new GoogleApiError(t("googleNoLongerAcceptsThisSign2"), "auth", 401, reason);
 }
 
 export function googleErrorKind(error: unknown): GoogleErrorKind | undefined {
@@ -113,12 +125,12 @@ export function isDnsResolutionError(error: unknown): boolean {
 }
 
 export function isTimeoutError(error: unknown): boolean {
-  return /Google Drive request timed out/.test(formatRequestError(error));
+  return error instanceof ConnectionError && error.timedOut;
 }
 
 /** The connection itself failed; Google never answered. */
 export function isNetworkError(error: unknown): boolean {
   if (error instanceof GoogleApiError) return false;
-  return isDnsResolutionError(error) || isTimeoutError(error)
+  return error instanceof ConnectionError || isDnsResolutionError(error)
     || /net::ERR_|offline|network|time(d )?out|failed to fetch|failed to connect|ECONN|ENOTFOUND|EAI_AGAIN|socket|connection (was )?(lost|reset|abort)/i.test(formatRequestError(error));
 }

@@ -1,24 +1,25 @@
 import { App, Notice, PluginSettingTab, Setting, setIcon } from "obsidian";
 import { canUseBrowserFlow, runGoogleNetworkDiagnostics } from "./auth";
+import { explainError } from "./errors";
 import type DriveVaultSyncPlugin from "./main";
-import { requestManualBackupName, showBackupRestoreModal } from "./modals";
+import { COUNT_LABELS, relativeTime, requestManualBackupName, showBackupRestoreModal } from "./modals";
 import { progressPercent } from "./progress";
 import { BackupMeta, DEFAULT_SETTINGS, ExternalImportMode } from "./types";
+import { t } from "./strings";
 
-const OAUTH_GUIDE_STEPS = [
-  "Open console.cloud.google.com and create a project (any name).",
-  "APIs & Services → Library: search for “Google Drive API” and enable it.",
-  "APIs & Services → OAuth consent screen: choose “External”, fill in the app name and your e-mail, and add your Google account under “Test users”.",
-  "APIs & Services → Credentials → Create credentials → OAuth client ID.",
-  "Application type: “TVs and Limited Input devices” (not “Web application”).",
-  "Copy the Client ID and the Client secret into the fields below."
+/** For people who set the plugin up with this kind of key; new installs use the wizard. */
+const DEVICE_CLIENT_STEPS = [
+  t("openConsoleCloudGoogleComWith"),
+  t("googleAuthPlatformClientsCreateClient"),
+  t("applicationTypeTvsAndLimitedInput"),
+  t("copyTheClientIdAndThe")
 ];
 
-const DESKTOP_CLIENT_STEPS = [
-  "Open console.cloud.google.com → APIs & Services → Credentials, in the same project as your current client.",
-  "Create credentials → OAuth client ID → Application type “Desktop app” → Create.",
-  "Copy its Client ID and Client secret into the fields below.",
-  "Press “Sign in with full access”. Google warns that the app is unverified — it is your own client, so choose Continue and allow Drive access."
+const FULL_ACCESS_STEPS = [
+  t("openConsoleCloudGoogleComWith2"),
+  t("createClientApplicationTypeDesktopApp"),
+  t("copyItsClientIdAndClient"),
+  t("pressSignInWithFullAccess")
 ];
 
 export class DriveVaultSyncSettingTab extends PluginSettingTab {
@@ -84,22 +85,22 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
     let title: string;
     let subtitle: string;
     if (!connected) {
-      title = "Not connected";
-      subtitle = "Connect your Google account below to start syncing this vault.";
+      title = t("notConnected");
+      subtitle = t("pressStartTheSetupBelowTo");
     } else if (syncing && progress) {
       title = `${progress.operation}… ${progressPercent(progress)}%`;
       subtitle = progress.stageDetail;
     } else if (!this.plugin.isInitialSyncCompleted()) {
-      title = "Connected — choose how to start";
-      subtitle = this.plugin.accountLabel ?? "Pick the first sync direction below.";
+      title = t("connectedChooseHowToStart");
+      subtitle = this.plugin.accountLabel ?? t("pickTheFirstSyncDirectionBelow");
     } else if (state === "error") {
-      title = "The last sync failed";
-      subtitle = status?.lastError ?? "Open the sync log for details.";
+      title = t("theLastSyncFailed2");
+      subtitle = status?.lastError ?? t("openTheSyncLogForDetails");
     } else {
-      title = failures > 0 ? `Synced, but ${failures} file${failures === 1 ? "" : "s"} failed` : "Everything is synced";
+      title = failures > 0 ? t("syncedButFailed", { failures }) : t("everythingIsSynced");
       subtitle = [
         this.plugin.accountLabel,
-        status?.lastFinishedAt ? `last sync ${describeTime(status.lastFinishedAt)}` : "not synced yet"
+        status?.lastFinishedAt ? t("lastSync", { time: relativeTime(status.lastFinishedAt) }) : t("notSyncedYet")
       ].filter(Boolean).join(" · ");
     }
     body.createDiv({ cls: "dvs-status-title", text: title });
@@ -110,25 +111,25 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
     } else if (connected && status?.lastSummary && this.plugin.isInitialSyncCompleted()) {
       const summary = status.lastSummary;
       const parts = [
-        summary.uploads ? `${summary.uploads} uploaded` : "",
-        summary.downloads ? `${summary.downloads} downloaded` : "",
-        summary.localDeletes + summary.remoteDeletes ? `${summary.localDeletes + summary.remoteDeletes} deleted` : "",
-        summary.conflicts ? `${summary.conflicts} conflicts` : "",
-        summary.errors ? `${summary.errors} errors` : ""
+        summary.uploads ? COUNT_LABELS.uploaded(summary.uploads) : "",
+        summary.downloads ? COUNT_LABELS.downloaded(summary.downloads) : "",
+        summary.localDeletes + summary.remoteDeletes ? COUNT_LABELS.deleted(summary.localDeletes + summary.remoteDeletes) : "",
+        summary.conflicts ? COUNT_LABELS.conflicts(summary.conflicts) : "",
+        summary.errors ? COUNT_LABELS.failed(summary.errors) : ""
       ].filter(Boolean);
-      if (parts.length > 0) body.createDiv({ cls: "dvs-status-summary", text: `Last run: ${parts.join(", ")}` });
+      if (parts.length > 0) body.createDiv({ cls: "dvs-status-summary", text: t("lastRun", { list: parts.join(", ") }) });
     }
 
     const actions = card.createDiv("dvs-status-actions");
     if (connected && this.plugin.isInitialSyncCompleted()) {
-      const sync = actions.createEl("button", { text: syncing ? "Show progress" : "Sync now", cls: "mod-cta" });
+      const sync = actions.createEl("button", { text: syncing ? t("showProgress") : t("syncNow"), cls: "mod-cta" });
       sync.addEventListener("click", () => {
         if (syncing) this.plugin.openProgressModal();
         else void this.plugin.syncNow(true);
       });
-      if (!syncing) actions.createEl("button", { text: "Progress" }).addEventListener("click", () => this.plugin.openProgressModal());
-      if (failures > 0) actions.createEl("button", { text: `Failed files (${failures})`, cls: "mod-warning" }).addEventListener("click", () => this.plugin.openSyncFailuresModal());
-      actions.createEl("button", { text: "Sync log" }).addEventListener("click", () => this.plugin.openSyncLogModal());
+      if (!syncing) actions.createEl("button", { text: t("progress") }).addEventListener("click", () => this.plugin.openProgressModal());
+      if (failures > 0) actions.createEl("button", { text: t("failedFiles", { failures }), cls: "mod-warning" }).addEventListener("click", () => this.plugin.openSyncFailuresModal());
+      actions.createEl("button", { text: t("syncLog") }).addEventListener("click", () => this.plugin.openSyncLogModal());
     }
   }
 
@@ -137,21 +138,31 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
   // -------------------------------------------------------------------------
 
   private renderSetup(containerEl: HTMLElement) {
-    new Setting(containerEl).setName("Connect Google Drive").setHeading();
-    containerEl.createEl("p", {
-      cls: "dvs-intro",
-      text: "Your notes are stored in your own Google Drive, in a folder this plugin creates. Google requires every user to create a free “OAuth client” once — it takes about five minutes."
-    });
-
-    const guide = containerEl.createEl("details", { cls: "dvs-guide" });
-    guide.createEl("summary", { text: "Step 1 — Create a Google OAuth client (step-by-step guide)" });
-    const list = guide.createEl("ol");
-    for (const step of OAUTH_GUIDE_STEPS) list.createEl("li", { text: step });
-    guide.createEl("p", { cls: "dvs-muted", text: "Unless you choose otherwise, access is limited to files this plugin creates (scope drive.file) — it cannot see the rest of your Google Drive." });
-
     new Setting(containerEl)
-      .setName("Step 2 — Client ID")
-      .setDesc("Looks like 1234567890-abc….apps.googleusercontent.com")
+      .setName(t("setUpThePlugin"))
+      .setDesc(t("theWizardLeadsYouThroughIt"))
+      .addButton((button) => button.setButtonText(t("startTheSetup")).setCta().onClick(() => this.plugin.openSetupWizard()));
+
+    const manual = containerEl.createEl("details", { cls: "dvs-section-details" });
+    manual.createEl("summary", { text: t("setUpByHand") });
+    this.renderSignInLink(manual);
+    if (canUseBrowserFlow()) {
+      new Setting(manual).setName(t("keyOfTheTypeDesktopApp")).setHeading();
+      this.renderDesktopClientFields(manual);
+      new Setting(manual)
+        .setName(t("allowAccessToTheWholeGoogle"))
+        .setDesc(t("leaveThisOffUnlessOtherApps"))
+        .addToggle((toggle) => toggle.setValue(this.plugin.settings.fullDriveAccess).onChange(async (value) => {
+          this.plugin.settings.fullDriveAccess = value;
+          await this.plugin.saveSettings();
+        }));
+    }
+    new Setting(manual).setName(t("keyOfTheTypeTvsAnd")).setHeading();
+    const steps = manual.createEl("ol", { cls: "dvs-steps" });
+    for (const step of DEVICE_CLIENT_STEPS) steps.createEl("li", { text: step });
+    new Setting(manual)
+      .setName("Client ID")
+      .setDesc(t("clientIdExample"))
       .addText((text) => text
         .setPlaceholder("Client ID")
         .setValue(this.plugin.settings.clientId)
@@ -159,9 +170,9 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
           this.plugin.settings.clientId = value.trim();
           await this.plugin.saveSettings();
         }));
-    new Setting(containerEl)
+    new Setting(manual)
       .setName("Client secret")
-      .setDesc("Stored only on this device, in the plugin's data file inside the vault's hidden settings folder. If you copy or share the whole vault folder, delete that file first.")
+      .setDesc(t("storedOnlyOnThisDeviceIn"))
       .addText((text) => {
         text.inputEl.type = "password";
         text.setPlaceholder("Client secret")
@@ -171,50 +182,35 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
           });
       });
-    if (canUseBrowserFlow()) {
-      const desktop = containerEl.createEl("details", { cls: "dvs-guide" });
-      desktop.open = !!this.plugin.settings.desktopClientId;
-      desktop.createEl("summary", { text: "On a computer: sign in through the browser with a “Desktop app” client" });
-      desktop.createEl("p", { cls: "dvs-muted", text: "When both fields are filled in, Connect signs in through the browser and Step 2 can stay empty." });
-      this.renderDesktopClientFields(desktop);
-      new Setting(desktop)
-        .setName("Allow access to the whole Google Drive")
-        .setDesc("Leave this off unless other apps put notes into the vault folder in Google Drive. When on, the plugin could read, change and delete every file in your Google Drive, not only its own folder.")
-        .addToggle((toggle) => toggle.setValue(this.plugin.settings.fullDriveAccess).onChange(async (value) => {
-          this.plugin.settings.fullDriveAccess = value;
-          await this.plugin.saveSettings();
-        }));
-    }
-    new Setting(containerEl)
-      .setName("Step 3 — Sign in with Google")
-      .setDesc("Opens Google in your browser and shows a short code to confirm.")
-      .addButton((button) => button.setButtonText("Connect").setCta().onClick(async () => {
+    new Setting(manual)
+      .setName(t("signInWithGoogle"))
+      .setDesc(t("usesTheDesktopAppKeyWhen"))
+      .addButton((button) => button.setButtonText(t("connect")).setCta().onClick(async () => {
         if (!this.plugin.canConnectInBrowser() && (!this.plugin.settings.clientId || !this.plugin.settings.clientSecret)) {
-          new Notice("Enter the Client ID and Client secret first.");
+          new Notice(t("enterTheClientIdAndClient"));
           return;
         }
         try {
           await this.plugin.connectGoogleDrive();
           this.display();
         } catch (error) {
-          new Notice(error instanceof Error ? error.message : "Could not connect Google Drive.");
+          new Notice(explainError(error));
         }
       }));
-    containerEl.createEl("p", {
-      cls: "dvs-muted",
-      text: "Already set up on another device? Open these settings there, choose “Sign in on another device” and scan the QR code with this device's camera — or copy the link there and paste it below."
-    });
+  }
+
+  private renderSignInLink(containerEl: HTMLElement) {
     let signInLink = "";
     new Setting(containerEl)
-      .setName("Sign in with a link from another device")
-      .setDesc("Paste the link (or the text your camera read from the QR code) from “Sign in on another device”.")
+      .setName(t("signInWithALinkFrom"))
+      .setDesc(t("pasteTheLinkOrTheText"))
       .addTextArea((area) => {
         area.setPlaceholder("obsidian://drive-vault-sync?payload=…").onChange((value) => { signInLink = value; });
         area.inputEl.rows = 3;
       })
-      .addButton((button) => button.setButtonText("Sign in").setCta().onClick(async () => {
+      .addButton((button) => button.setButtonText(t("signIn")).setCta().onClick(async () => {
         if (!signInLink.trim()) {
-          new Notice("Paste the sign-in link first.");
+          new Notice(t("pasteTheSignInLinkFirst"));
           return;
         }
         await this.plugin.handleAuthImport(signInLink);
@@ -225,7 +221,7 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
   private renderDesktopClientFields(containerEl: HTMLElement) {
     const settings = this.plugin.settings;
     new Setting(containerEl)
-      .setName("Desktop client ID")
+      .setName("Client ID")
       .addText((text) => text
         .setPlaceholder("1234567890-abc….apps.googleusercontent.com")
         .setValue(settings.desktopClientId)
@@ -234,7 +230,7 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         }));
     new Setting(containerEl)
-      .setName("Desktop client secret")
+      .setName("Client secret")
       .addText((text) => {
         text.inputEl.type = "password";
         text.setPlaceholder("Client secret")
@@ -247,16 +243,16 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
   }
 
   private renderFirstSync(containerEl: HTMLElement) {
-    new Setting(containerEl).setName("Start syncing").setHeading();
-    containerEl.createEl("p", { cls: "dvs-intro", text: "This is a one-time choice for this device. Automatic sync stays paused until you choose." });
+    new Setting(containerEl).setName(t("startSyncing")).setHeading();
+    containerEl.createEl("p", { cls: "dvs-intro", text: t("nothingIsChangedYetYouSee") });
     new Setting(containerEl)
-      .setName("Download from Google Drive")
-      .setDesc("For a device you are adding to an existing setup. Files that already match the cloud stay as they are; only missing or different files are downloaded — you can keep files that exist only here.")
-      .addButton((button) => button.setButtonText("Download").setCta().onClick(() => void this.runFirstSync("cloud-to-local")));
+      .setName(t("downloadFromGoogleDrive"))
+      .setDesc(t("theVaultAlreadySyncsOnAnother"))
+      .addButton((button) => button.setButtonText(t("download")).setCta().onClick(() => void this.runFirstSync("cloud-to-local")));
     new Setting(containerEl)
-      .setName("Upload this vault")
-      .setDesc("For your first device, when Google Drive has no copy yet. An existing cloud copy is never replaced here.")
-      .addButton((button) => button.setButtonText("Upload").setWarning().onClick(() => void this.runFirstSync("local-to-cloud")));
+      .setName(t("uploadThisVault"))
+      .setDesc(t("thisIsYourFirstDeviceAnd"))
+      .addButton((button) => button.setButtonText(t("upload")).onClick(() => void this.runFirstSync("local-to-cloud")));
   }
 
   private async runFirstSync(direction: "cloud-to-local" | "local-to-cloud") {
@@ -264,7 +260,7 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
       await this.plugin.runInitialSync(direction);
       this.display();
     } catch (error) {
-      new Notice(error instanceof Error ? error.message : "First sync failed.");
+      new Notice(explainError(error));
     }
   }
 
@@ -274,19 +270,19 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
 
   private renderSyncSection(containerEl: HTMLElement) {
     const settings = this.plugin.settings;
-    new Setting(containerEl).setName("Sync").setHeading();
+    new Setting(containerEl).setName(t("sync")).setHeading();
 
     new Setting(containerEl)
-      .setName("Sync when I edit notes")
-      .setDesc("Changes are sent a few seconds after you stop typing.")
+      .setName(t("syncWhenIEditNotes"))
+      .setDesc(t("changesAreSentAFewSeconds"))
       .addToggle((toggle) => toggle.setValue(settings.autoSyncEnabled).onChange(async (value) => {
         settings.autoSyncEnabled = value;
         await this.plugin.saveSettings();
         this.plugin.configureTimers();
       }));
     new Setting(containerEl)
-      .setName("Wait after an edit")
-      .setDesc("Seconds of quiet before an automatic sync starts.")
+      .setName(t("waitAfterAnEdit"))
+      .setDesc(t("secondsOfQuietBeforeAnAutomatic"))
       .addSlider((slider) => slider
         .setLimits(1, 60, 1)
         .setValue(Math.max(1, settings.syncDebounceSeconds))
@@ -296,23 +292,23 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         }));
     new Setting(containerEl)
-      .setName("Sync when Obsidian starts")
+      .setName(t("syncWhenObsidianStarts"))
       .addToggle((toggle) => toggle.setValue(settings.syncOnStartup).onChange(async (value) => {
         settings.syncOnStartup = value;
         await this.plugin.saveSettings();
       }));
     new Setting(containerEl)
-      .setName("Watch for changes from other devices")
-      .setDesc("Checks a tiny marker on Google Drive and syncs only when another device changed something.")
+      .setName(t("watchForChangesFromOtherDevices"))
+      .setDesc(t("checksATinyMarkerOnGoogle"))
       .addToggle((toggle) => toggle.setValue(settings.cloudWatchEnabled).onChange(async (value) => {
         settings.cloudWatchEnabled = value;
         await this.plugin.saveSettings();
         this.plugin.configureTimers();
       }))
       .addDropdown((dropdown) => {
-        for (const seconds of [15, 30, 60, 120, 300]) dropdown.addOption(String(seconds), seconds < 60 ? `every ${seconds} s` : `every ${seconds / 60} min`);
+        for (const seconds of [15, 30, 60, 120, 300]) dropdown.addOption(String(seconds), seconds < 60 ? everySeconds(seconds) : everyMinutes(seconds / 60));
         if (!dropdown.selectEl.querySelector(`option[value="${settings.cloudWatchIntervalSeconds}"]`)) {
-          dropdown.addOption(String(settings.cloudWatchIntervalSeconds), `every ${settings.cloudWatchIntervalSeconds} s`);
+          dropdown.addOption(String(settings.cloudWatchIntervalSeconds), everySeconds(settings.cloudWatchIntervalSeconds));
         }
         dropdown.setValue(String(settings.cloudWatchIntervalSeconds)).onChange(async (value) => {
           settings.cloudWatchIntervalSeconds = Math.max(10, Number(value) || DEFAULT_SETTINGS.cloudWatchIntervalSeconds);
@@ -321,17 +317,17 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
         });
       });
     new Setting(containerEl)
-      .setName("Full check as a safety net")
-      .setDesc("Runs a complete sync periodically, even if nothing seemed to change.")
+      .setName(t("fullCheckAsASafetyNet"))
+      .setDesc(t("runsACompleteSyncPeriodicallyEven"))
       .addToggle((toggle) => toggle.setValue(settings.fullSyncFallbackEnabled).onChange(async (value) => {
         settings.fullSyncFallbackEnabled = value;
         await this.plugin.saveSettings();
         this.plugin.configureTimers();
       }))
       .addDropdown((dropdown) => {
-        for (const minutes of [15, 30, 60, 120, 240]) dropdown.addOption(String(minutes), minutes < 60 ? `every ${minutes} min` : `every ${minutes / 60} h`);
+        for (const minutes of [15, 30, 60, 120, 240]) dropdown.addOption(String(minutes), minutes < 60 ? everyMinutes(minutes) : everyHours(minutes / 60));
         if (!dropdown.selectEl.querySelector(`option[value="${settings.syncIntervalMinutes}"]`)) {
-          dropdown.addOption(String(settings.syncIntervalMinutes), `every ${settings.syncIntervalMinutes} min`);
+          dropdown.addOption(String(settings.syncIntervalMinutes), everyMinutes(settings.syncIntervalMinutes));
         }
         dropdown.setValue(String(settings.syncIntervalMinutes)).onChange(async (value) => {
           settings.syncIntervalMinutes = Math.max(1, Number(value) || DEFAULT_SETTINGS.syncIntervalMinutes);
@@ -340,12 +336,12 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
         });
       });
     new Setting(containerEl)
-      .setName("When a note changed on two devices")
-      .setDesc("Markdown edits in different parts of a note are always combined automatically. This applies only when they overlap.")
+      .setName(t("whenANoteChangedOnTwo"))
+      .setDesc(t("markdownEditsInDifferentPartsOf"))
       .addDropdown((dropdown) => dropdown
-        .addOption("keep-both", "Ask me (keep both if unsure)")
-        .addOption("prefer-local", "Keep this device's version")
-        .addOption("prefer-remote", "Keep the cloud version")
+        .addOption("keep-both", t("askMeKeepBothIfUnsure"))
+        .addOption("prefer-local", t("keepThisDevicesVersion"))
+        .addOption("prefer-remote", t("keepTheCloudVersion"))
         .setValue(settings.conflictPolicy)
         .onChange(async (value) => {
           settings.conflictPolicy = value as typeof settings.conflictPolicy;
@@ -359,10 +355,10 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
 
   private renderBackupSection(containerEl: HTMLElement) {
     const settings = this.plugin.settings;
-    new Setting(containerEl).setName("Backups").setHeading();
+    new Setting(containerEl).setName(t("backups")).setHeading();
     new Setting(containerEl)
-      .setName("Back up before overwriting or deleting")
-      .setDesc("Keeps the previous version of every file a sync replaces or removes, in Google Drive.")
+      .setName(t("backUpBeforeOverwritingOrDeleting"))
+      .setDesc(t("keepsThePreviousVersionOfEvery"))
       .addToggle((toggle) => toggle.setValue(settings.backupEnabled).onChange(async (value) => {
         settings.backupEnabled = value;
         await this.plugin.saveSettings();
@@ -370,12 +366,12 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
       }));
     if (settings.backupEnabled) {
       new Setting(containerEl)
-        .setName("How often")
-        .setDesc("“Only when needed” backs up risky changes only. “Regularly” also keeps your ordinary edits at most once per interval.")
+        .setName(t("howOften"))
+        .setDesc(t("onlyWhenNeededBacksUpRisky"))
         .addDropdown((dropdown) => dropdown
-          .addOption("safety-only", "Only when needed")
-          .addOption("timed", "Regularly")
-          .addOption("every-sync", "Every sync")
+          .addOption("safety-only", t("onlyWhenNeeded"))
+          .addOption("timed", t("regularly"))
+          .addOption("every-sync", t("everySync"))
           .setValue(settings.backupMode)
           .onChange(async (value) => {
             settings.backupMode = value as typeof settings.backupMode;
@@ -384,11 +380,11 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
           }));
       if (settings.backupMode === "timed") {
         new Setting(containerEl)
-          .setName("Regular backup interval")
+          .setName(t("regularBackupInterval"))
           .addDropdown((dropdown) => {
-            for (const minutes of [15, 30, 60, 180, 720, 1440]) dropdown.addOption(String(minutes), minutes < 60 ? `${minutes} min` : `${minutes / 60} h`);
+            for (const minutes of [15, 30, 60, 180, 720, 1440]) dropdown.addOption(String(minutes), minutes < 60 ? everyMinutes(minutes) : everyHours(minutes / 60));
             if (!dropdown.selectEl.querySelector(`option[value="${settings.backupIntervalMinutes}"]`)) {
-              dropdown.addOption(String(settings.backupIntervalMinutes), `${settings.backupIntervalMinutes} min`);
+              dropdown.addOption(String(settings.backupIntervalMinutes), everyMinutes(settings.backupIntervalMinutes));
             }
             dropdown.setValue(String(settings.backupIntervalMinutes)).onChange(async (value) => {
               settings.backupIntervalMinutes = Math.max(1, Number(value) || DEFAULT_SETTINGS.backupIntervalMinutes);
@@ -397,8 +393,8 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
           });
       }
       new Setting(containerEl)
-        .setName("Automatic backups to keep")
-        .setDesc("Older automatic backups are deleted. Manual backups are never deleted automatically.")
+        .setName(t("automaticBackupsToKeep"))
+        .setDesc(t("olderAutomaticBackupsAreDeletedManual"))
         .addSlider((slider) => slider
           .setLimits(1, 50, 1)
           .setValue(settings.maxBackups)
@@ -410,32 +406,32 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
     }
 
     new Setting(containerEl)
-      .setName("Full backup now")
-      .setDesc("Uploads a complete, named copy of this vault that is kept until you delete it.")
-      .addButton((button) => button.setButtonText("Create backup").onClick(async () => {
+      .setName(t("fullBackupNow"))
+      .setDesc(t("uploadsACompleteNamedCopyOf"))
+      .addButton((button) => button.setButtonText(t("createBackup")).onClick(async () => {
         const label = await requestManualBackupName(this.app);
         if (!label) return;
-        button.setDisabled(true).setButtonText("Creating…");
+        button.setDisabled(true).setButtonText(t("creating"));
         this.plugin.openProgressModal();
         try {
           await this.plugin.createManualBackup(label);
           this.display();
         } catch (error) {
-          new Notice(error instanceof Error ? error.message : "The backup failed.");
-          button.setDisabled(false).setButtonText("Create backup");
+          new Notice(explainError(error));
+          button.setDisabled(false).setButtonText(t("createBackup"));
         }
       }));
 
     const browser = containerEl.createEl("details", { cls: "dvs-section-details" });
-    browser.createEl("summary", { text: "Browse and restore backups" });
+    browser.createEl("summary", { text: t("browseAndRestoreBackups") });
     const manualEl = browser.createDiv();
     const autoEl = browser.createDiv();
     let loaded = false;
     browser.addEventListener("toggle", () => {
       if (!browser.open || loaded) return;
       loaded = true;
-      this.renderBackupList(manualEl, "Manual backups", () => this.plugin.getManualBackups(), (backup) => this.plugin.deleteManualBackup(backup));
-      this.renderBackupList(autoEl, "Automatic backups", () => this.plugin.getBackups(), (backup) => this.plugin.deleteBackup(backup));
+      this.renderBackupList(manualEl, t("manualBackups"), () => this.plugin.getManualBackups(), (backup) => this.plugin.deleteManualBackup(backup));
+      this.renderBackupList(autoEl, t("automaticBackups"), () => this.plugin.getBackups(), (backup) => this.plugin.deleteBackup(backup));
     });
   }
 
@@ -447,45 +443,45 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
   ) {
     container.createEl("h4", { text: title, cls: "dvs-subheading" });
     const listEl = container.createDiv("dvs-backup-list");
-    listEl.setText("Loading…");
+    listEl.setText(t("loading"));
     load().then((backups) => {
       listEl.empty();
       if (backups.length === 0) {
-        listEl.createDiv({ cls: "dvs-muted", text: "None yet." });
+        listEl.createDiv({ cls: "dvs-muted", text: t("noneYet") });
         return;
       }
       for (const backup of backups) {
-        const files = backup.kind === "manual" ? `${backup.changedCount} files` : `${backup.changedCount} changed, ${backup.deletedCount} deleted`;
+        const files = backup.kind === "manual" ? t("files", { changedCount: backup.changedCount }) : t("changedDeleted", { changedCount: backup.changedCount, deletedCount: backup.deletedCount });
         new Setting(listEl)
           .setName(backup.label || new Date(backup.createdAt).toLocaleString())
           .setDesc(`${backup.label ? `${new Date(backup.createdAt).toLocaleString()} · ` : ""}${backup.deviceName} · ${files}`)
-          .addButton((button) => button.setButtonText("Open").onClick(async () => {
+          .addButton((button) => button.setButtonText(t("open")).onClick(async () => {
             try {
-              button.setDisabled(true).setButtonText("Loading…");
+              button.setDisabled(true).setButtonText(t("loading"));
               const data = await this.plugin.drive.loadBackupData(backup.fileId);
-              button.setDisabled(false).setButtonText("Open");
+              button.setDisabled(false).setButtonText(t("open"));
               const choice = await showBackupRestoreModal(this.app, backup, data, (fileId) => this.plugin.drive.downloadFile(fileId));
               if (!choice) return;
               this.plugin.openProgressModal();
               if (choice.type === "file") await this.plugin.restoreFileFromBackup(backup, choice.path);
               else await this.plugin.restoreFromBackup(backup);
             } catch (error) {
-              button.setDisabled(false).setButtonText("Open");
-              new Notice(error instanceof Error ? error.message : "Restore failed.");
+              button.setDisabled(false).setButtonText(t("open"));
+              new Notice(explainError(error));
             }
           }))
-          .addExtraButton((button) => button.setIcon("trash-2").setTooltip("Delete this backup").onClick(async () => {
+          .addExtraButton((button) => button.setIcon("trash-2").setTooltip(t("deleteThisBackup")).onClick(async () => {
             try {
               await remove(backup);
               container.empty();
               this.renderBackupList(container, title, load, remove);
             } catch (error) {
-              new Notice(error instanceof Error ? error.message : "Could not delete the backup.");
+              new Notice(explainError(error));
             }
           }));
       }
     }).catch((error) => {
-      listEl.setText(error instanceof Error ? error.message : "Could not load backups.");
+      listEl.setText(explainError(error));
     });
   }
 
@@ -494,22 +490,22 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
   // -------------------------------------------------------------------------
 
   private renderDeviceSection(containerEl: HTMLElement) {
-    new Setting(containerEl).setName("This device").setHeading();
+    new Setting(containerEl).setName(t("thisDevice")).setHeading();
     new Setting(containerEl)
-      .setName("Device name")
-      .setDesc("Shown to your other devices in conflicts and backups.")
+      .setName(t("deviceName"))
+      .setDesc(t("shownToYourOtherDevicesIn"))
       .addText((text) => text
-        .setPlaceholder("My laptop")
+        .setPlaceholder(t("myLaptop"))
         .setValue(this.plugin.settings.deviceName)
         .onChange(async (value) => {
           this.plugin.settings.deviceName = value.trim();
           await this.plugin.saveSettings();
         }));
     new Setting(containerEl)
-      .setName("Google account")
-      .setDesc(this.plugin.accountLabel ?? "Connected")
-      .addButton((button) => button.setButtonText("Sign in on another device").onClick(() => this.plugin.showAuthExportModal()))
-      .addButton((button) => button.setButtonText("Disconnect").setWarning().onClick(async () => {
+      .setName(t("googleAccount"))
+      .setDesc(this.plugin.accountLabel ?? t("connected"))
+      .addButton((button) => button.setButtonText(t("signInOnAnotherDevice")).onClick(() => this.plugin.showAuthExportModal()))
+      .addButton((button) => button.setButtonText(t("disconnect")).setWarning().onClick(async () => {
         await this.plugin.disconnectGoogleDrive();
         this.display();
       }));
@@ -521,37 +517,37 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
   private renderFullAccess(containerEl: HTMLElement) {
     const fullAccess = this.plugin.hasFullDriveAccess();
     new Setting(containerEl)
-      .setName("Files added by other apps")
+      .setName(t("filesAddedByOtherApps"))
       .setDesc(fullAccess
-        ? "On. Notes that other apps put into the vault folder in Google Drive are downloaded here too."
-        : "Off. This sign-in only sees files this plugin created, so notes that other apps add in Google Drive are not downloaded. Leave it like this unless you need them: turning it on gives the plugin access to your whole Google Drive.");
+        ? t("onNotesThatOtherAppsPut")
+        : t("offThisSignInOnlySees"));
     if (!canUseBrowserFlow()) {
       if (!fullAccess) {
-        containerEl.createEl("p", { cls: "dvs-muted", text: "On a phone: turn this on in the desktop app, then use “Sign in on another device” there and scan the QR code here." });
+        containerEl.createEl("p", { cls: "dvs-muted", text: t("onAPhoneTurnThisOn") });
       }
       return;
     }
     const details = containerEl.createEl("details", { cls: "dvs-guide" });
-    details.createEl("summary", { text: fullAccess ? "Desktop app OAuth client" : "Turn on: create a “Desktop app” OAuth client" });
+    details.createEl("summary", { text: fullAccess ? t("yourGoogleKey") : t("turnOn") });
     if (!fullAccess) {
       const steps = details.createEl("ol");
-      for (const step of DESKTOP_CLIENT_STEPS) steps.createEl("li", { text: step });
+      for (const step of FULL_ACCESS_STEPS) steps.createEl("li", { text: step });
     }
     this.renderDesktopClientFields(details);
-    const label = fullAccess ? "Sign in again" : "Sign in with full access";
+    const label = fullAccess ? t("signInAgain") : t("signInWithFullAccess");
     new Setting(details)
       .setName(label)
-      .setDesc("Opens Google in your browser. Your sync state and settings stay as they are. Afterwards, use “Sign in on another device” to update your phone.")
+      .setDesc(t("opensGoogleInYourBrowserYour"))
       .addButton((button) => button.setButtonText(label).setCta().onClick(async () => {
         if (!this.plugin.canConnectInBrowser()) {
-          new Notice("Enter the Desktop client ID and secret first.");
+          new Notice(t("enterTheClientIdAndClient"));
           return;
         }
         try {
           await this.plugin.connectGoogleDrive(true);
           this.display();
         } catch (error) {
-          new Notice(error instanceof Error ? error.message : "Could not sign in.");
+          new Notice(explainError(error));
         }
       }));
   }
@@ -559,35 +555,35 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
   private renderExternalImport(containerEl: HTMLElement) {
     const settings = this.plugin.settings;
     new Setting(containerEl)
-      .setName("Import files added by other apps")
-      .setDesc("On: new and changed files that other apps put into the vault folder in Google Drive are downloaded during sync. The whole folder is checked on every manual sync and every few hours, so nothing is missed. Needs full access. More than 50 files at once always wait for your review. Local changes are never overwritten — both versions are kept.")
+      .setName(t("importFilesAddedByOtherApps"))
+      .setDesc(t("onNewAndChangedFilesThat"))
       .addDropdown((dropdown) => dropdown
-        .addOption("off", "Off")
-        .addOption("on", "On")
+        .addOption("off", t("off"))
+        .addOption("on", t("on"))
         .setValue(settings.externalImportMode === "on" ? "on" : "off")
         .onChange(async (value) => {
           settings.externalImportMode = value as ExternalImportMode;
           this.plugin.externalImportHeld = false;
           await this.plugin.saveSettings();
         }))
-      .addButton((button) => button.setButtonText("Preview").onClick(() => void this.plugin.previewExternalImport()));
+      .addButton((button) => button.setButtonText(t("preview")).onClick(() => void this.plugin.previewExternalImport()));
     new Setting(containerEl)
-      .setName("Tidy up imported originals")
-      .setDesc("After a file added by another app is copied into the vault, its original in Google Drive goes to the Drive trash (it can be restored there for 30 days). This stops duplicate files with the same name piling up in the vault folder.")
+      .setName(t("tidyUpImportedOriginals"))
+      .setDesc(t("afterAFileAddedByAnother"))
       .addToggle((toggle) => toggle.setValue(settings.externalTrashOriginals !== false).onChange(async (value) => {
         settings.externalTrashOriginals = value;
         await this.plugin.saveSettings();
       }));
     new Setting(containerEl)
-      .setName("Keep only the newest copy of a note")
-      .setDesc("When Google Drive holds several files with the same name for one note (for example when another app saved a new version instead of replacing the old one), the older copies go to the Drive trash after the newest version is in the vault. They can be restored there for 30 days. A copy newer than the vault's version is imported first, never trashed.")
+      .setName(t("keepOnlyTheNewestCopyOf"))
+      .setDesc(t("whenGoogleDriveHoldsSeveralFiles"))
       .addToggle((toggle) => toggle.setValue(settings.externalDedupe !== false).onChange(async (value) => {
         settings.externalDedupe = value;
         await this.plugin.saveSettings();
       }));
     new Setting(containerEl)
-      .setName("Check the whole folder every, hours")
-      .setDesc("Lists every file in the vault folder in Google Drive to find files the quick check missed. A manual sync always does this.")
+      .setName(t("checkTheWholeFolderEveryHours"))
+      .setDesc(t("listsEveryFileInTheVault"))
       .addText((text) => text.setValue(String(settings.externalFullScanHours ?? DEFAULT_SETTINGS.externalFullScanHours)).onChange(async (value) => {
         const hours = Number(value);
         if (!Number.isFinite(hours) || hours < 1) return;
@@ -595,8 +591,8 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
         await this.plugin.saveSettings();
       }));
     new Setting(containerEl)
-      .setName("Sync recent files first, days")
-      .setDesc("Files changed in this many days are transferred first, newest first; everything else follows in the usual order. 0 turns this off.")
+      .setName(t("syncRecentFilesFirstDays"))
+      .setDesc(t("filesChangedInThisManyDays"))
       .addText((text) => text.setValue(String(settings.recentFirstDays ?? DEFAULT_SETTINGS.recentFirstDays)).onChange(async (value) => {
         const days = Number(value);
         if (!Number.isFinite(days) || days < 0) return;
@@ -604,8 +600,8 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
         await this.plugin.saveSettings();
       }));
     new Setting(containerEl)
-      .setName("Largest file to import, MB")
-      .setDesc("Bigger files are skipped so phones don't run out of memory.")
+      .setName(t("largestFileToImportMb"))
+      .setDesc(t("biggerFilesAreSkippedSoPhones"))
       .addText((text) => text.setValue(String(settings.externalMaxFileSizeMB)).onChange(async (value) => {
         const megabytes = Number(value);
         if (!Number.isFinite(megabytes) || megabytes <= 0) return;
@@ -621,23 +617,24 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
   private renderAdvancedSection(containerEl: HTMLElement, connected: boolean) {
     const settings = this.plugin.settings;
     const details = containerEl.createEl("details", { cls: "dvs-section-details" });
-    details.createEl("summary", { text: "Advanced" });
+    details.createEl("summary", { text: t("advanced") });
 
-    if (connected) {
+    const clientId = this.plugin.getStoredAuth()?.client_id ?? settings.clientId;
+    if (connected && clientId) {
       new Setting(details)
-        .setName("OAuth client")
-        .setDesc(`${settings.clientId ? `Client ID ${settings.clientId.slice(0, 16)}…` : "Not set"}. To use a different client, disconnect and run the setup again.`);
+        .setName(t("googleKey"))
+        .setDesc(t("clientIdToUseADifferent", { part: clientId.slice(0, 16) }));
     }
     new Setting(details)
-      .setName("Google Drive folder")
-      .setDesc("Name of the folder in your Google Drive that holds this vault. Change it only before the first sync, or to start a separate copy.")
+      .setName(t("googleDriveFolder"))
+      .setDesc(t("nameOfTheFolderInYour"))
       .addText((text) => text.setValue(settings.remoteFolderName).onChange(async (value) => {
         settings.remoteFolderName = value.trim() || DEFAULT_SETTINGS.remoteFolderName;
         await this.plugin.saveSettings();
       }));
     new Setting(details)
-      .setName("Excluded paths")
-      .setDesc("One file or folder per line (folders end with /). These are never synced.")
+      .setName(t("excludedPaths"))
+      .setDesc(t("oneFileOrFolderPerLine"))
       .addTextArea((text) => {
         text.inputEl.rows = 7;
         text.inputEl.addClass("dvs-textarea");
@@ -647,8 +644,8 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
         });
       });
     new Setting(details)
-      .setName("Deletion safety limit")
-      .setDesc("If a sync would delete more than this share of your synced files, it stops and asks first.")
+      .setName(t("deletionSafetyLimit"))
+      .setDesc(t("ifASyncWouldDeleteMore"))
       .addSlider((slider) => slider
         .setLimits(0, 100, 5)
         .setValue(settings.maxDeletionPercent)
@@ -658,8 +655,8 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         }));
     new Setting(details)
-      .setName("Parallel transfers")
-      .setDesc("More is faster on good connections; lower it if Google reports rate limits.")
+      .setName(t("parallelTransfers"))
+      .setDesc(t("moreIsFasterOnGoodConnections"))
       .addSlider((slider) => slider
         .setLimits(1, 8, 1)
         .setValue(settings.requestConcurrency)
@@ -670,27 +667,27 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         }));
     new Setting(details)
-      .setName("Debug logging")
-      .setDesc("Writes extra details to the developer console. Tokens and note contents are never logged.")
+      .setName(t("debugLogging"))
+      .setDesc(t("writesExtraDetailsToTheDeveloper"))
       .addToggle((toggle) => toggle.setValue(settings.debugMode).onChange(async (value) => {
         settings.debugMode = value;
         await this.plugin.saveSettings();
       }));
     if (connected) {
       new Setting(details)
-        .setName("Clean up Google Drive")
-        .setDesc("Find leftover duplicate files in the sync folder that no device uses.")
-        .addButton((button) => button.setButtonText("Scan").onClick(() => void this.plugin.cleanRemoteDuplicates()));
+        .setName(t("cleanUpGoogleDrive"))
+        .setDesc(t("findLeftoverDuplicateFilesInThe"))
+        .addButton((button) => button.setButtonText(t("scan")).onClick(() => void this.plugin.cleanRemoteDuplicates()));
     }
 
     const diagnostics = new Setting(details)
-      .setName("Connection test")
-      .setDesc("Checks that this device can reach Google sign-in and Google Drive.");
+      .setName(t("connectionTest"))
+      .setDesc(t("checksThatThisDeviceCanReach"));
     const resultEl = details.createDiv("dvs-diagnostics dvs-hidden");
-    diagnostics.addButton((button) => button.setButtonText("Run test").onClick(async () => {
-      button.setDisabled(true).setButtonText("Testing…");
+    diagnostics.addButton((button) => button.setButtonText(t("runTest")).onClick(async () => {
+      button.setDisabled(true).setButtonText(t("testing"));
       resultEl.removeClass("dvs-hidden");
-      resultEl.setText("Testing…");
+      resultEl.setText(t("testing"));
       try {
         const results = await runGoogleNetworkDiagnostics(settings.clientId, settings.clientSecret);
         resultEl.empty();
@@ -699,19 +696,19 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
           const ok = result.reachable;
           const head = item.createDiv("dvs-diagnostic-head");
           setIcon(head.createSpan(ok ? "dvs-success-text" : "dvs-error-text"), ok ? "check-circle" : "x-circle");
-          head.createSpan({ text: `${result.name} — ${ok ? `reachable (HTTP ${result.status}, ${result.durationMs} ms)` : "unreachable"}` });
+          head.createSpan({ text: ok ? t("reachableHttpMs", { name: result.name, status: result.status, durationMs: result.durationMs }) : t("noConnection", { name: result.name }) });
           if (result.note) item.createDiv({ cls: "dvs-muted", text: result.note });
           if (!ok && result.error) item.createDiv({ cls: "dvs-error-text", text: result.error });
           if (ok && !result.ok && !result.expectedErrorResponse && result.responseDescription) {
-            item.createDiv({ cls: "dvs-muted", text: `Google said: ${result.responseDescription}` });
+            item.createDiv({ cls: "dvs-muted", text: t("googleSaid", { responseDescription: result.responseDescription }) });
           }
         }
         const failures = results.filter((result) => !result.reachable).length;
-        new Notice(failures === 0 ? "Google is reachable from this device." : `${failures} Google service${failures === 1 ? " is" : "s are"} unreachable from this device.`);
+        new Notice(failures === 0 ? t("googleIsReachableFromThisDevice") : t("googleUnreachableFromThisDevice", { failures }));
       } catch (error) {
-        resultEl.setText(error instanceof Error ? error.message : "The test failed.");
+        resultEl.setText(explainError(error));
       } finally {
-        button.setDisabled(false).setButtonText("Run test");
+        button.setDisabled(false).setButtonText(t("runTest"));
       }
     }));
   }
@@ -722,44 +719,45 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
 
   private renderDangerZone(containerEl: HTMLElement) {
     const details = containerEl.createEl("details", { cls: "dvs-section-details dvs-danger" });
-    details.createEl("summary", { text: "Danger zone" });
-    details.createEl("p", { cls: "dvs-muted", text: "Use these only to recover from a broken sync. A snapshot and a backup are created first." });
+    details.createEl("summary", { text: t("dangerZone") });
+    details.createEl("p", { cls: "dvs-muted", text: t("useTheseOnlyToRecoverFrom") });
     new Setting(details)
-      .setName("Replace the cloud copy with this vault")
-      .setDesc("Uploads this vault as the only truth. Other devices replace their files with it on their next sync.")
-      .addButton((button) => button.setButtonText("Replace cloud").setWarning().onClick(async () => {
+      .setName(t("replaceTheCloudCopyWithThis2"))
+      .setDesc(t("uploadsThisVaultAsTheOnly"))
+      .addButton((button) => button.setButtonText(t("replaceCloud")).setWarning().onClick(async () => {
         try {
           await this.plugin.confirmAndResetCloudFromLocal();
           this.display();
         } catch (error) {
-          new Notice(error instanceof Error ? error.message : "Could not replace the cloud copy.");
+          new Notice(explainError(error));
         }
       }));
     new Setting(details)
-      .setName("Replace this vault with the cloud copy")
-      .setDesc("Downloads everything from Google Drive and overwrites this device. You choose which local-only files to keep.")
-      .addButton((button) => button.setButtonText("Replace this vault").setWarning().onClick(async () => {
+      .setName(t("replaceThisVaultWithTheCloud2"))
+      .setDesc(t("downloadsEverythingFromGoogleDriveAnd"))
+      .addButton((button) => button.setButtonText(t("replaceThisVault")).setWarning().onClick(async () => {
         try {
           await this.plugin.confirmAndResetLocalFromCloud();
           this.display();
         } catch (error) {
-          new Notice(error instanceof Error ? error.message : "Could not replace this vault.");
+          new Notice(explainError(error));
         }
       }));
     new Setting(details)
-      .setName("Forget the sync state of this device")
-      .setDesc("Keeps all files. The next sync compares every file from scratch.")
-      .addButton((button) => button.setButtonText("Reset").onClick(() => void this.plugin.resetLocalSyncIndex()));
+      .setName(t("forgetTheSyncStateOfThis"))
+      .setDesc(t("keepsAllFilesTheNextSync"))
+      .addButton((button) => button.setButtonText(t("reset")).onClick(() => void this.plugin.resetLocalSyncIndex()));
   }
 }
 
-function describeTime(timestamp: number): string {
-  const seconds = Math.round((Date.now() - timestamp) / 1000);
-  if (seconds < 60) return "just now";
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} min ago`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours} h ago`;
-  return new Date(timestamp).toLocaleString();
+function everySeconds(count: number): string {
+  return t("everyS", { count });
 }
 
+function everyMinutes(count: number): string {
+  return t("everyMin", { count });
+}
+
+function everyHours(count: number): string {
+  return t("everyH", { count });
+}

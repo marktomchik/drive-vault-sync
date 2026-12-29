@@ -1,3 +1,4 @@
+import { t } from "./strings";
 import { TFile, Vault } from "obsidian";
 import { LocalFileMeta } from "./types";
 import { contentFor, getExtension, ignoredPatternsFromSettings, isIgnored, isLikelyText, sha256Hex } from "./utils";
@@ -38,14 +39,14 @@ export class LocalVaultScanner {
   /** Text only when it holds exactly the bytes on disk; otherwise the bytes themselves. */
   async read(path: string, forceBinary = false): Promise<string | ArrayBuffer> {
     const file = this.vault.getAbstractFileByPath(path);
-    if (!(file instanceof TFile)) throw new Error(`Local file not found: ${path}`);
+    if (!(file instanceof TFile)) throw new Error(t("isNoLongerOnThisDevice", { path }));
     const bytes = await this.vault.readBinary(file);
     return forceBinary ? bytes : contentFor(path, bytes);
   }
 
   async readText(path: string): Promise<string> {
     const file = this.vault.getAbstractFileByPath(path);
-    if (!(file instanceof TFile)) throw new Error(`Local file not found: ${path}`);
+    if (!(file instanceof TFile)) throw new Error(t("isNoLongerOnThisDevice", { path }));
     return this.vault.read(file);
   }
 

@@ -369,6 +369,43 @@
   text-align: center;
 }
 
+/* ---------- Setup wizard and first sync ---------- */
+
+.dvs-wizard-step {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+.dvs-wizard .dvs-steps li {
+  margin-bottom: var(--size-4-2);
+  color: var(--text-normal);
+}
+
+.dvs-error-text:empty {
+  display: none;
+}
+
+.dvs-summary {
+  margin: 0 0 var(--size-4-3);
+}
+
+.dvs-summary-row {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: var(--size-4-3);
+  padding: var(--size-4-2) 0;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.dvs-summary-row dt {
+  color: var(--text-muted);
+}
+
+.dvs-summary-row dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 /* ---------- Sign-in ---------- */
 
 .dvs-steps {
@@ -510,10 +547,6 @@
   }
 }
 
-.dvs-choice-card.is-recommended {
-  border-color: var(--interactive-accent);
-}
-
 .dvs-choice-icon {
   display: flex;
   color: var(--interactive-accent);
@@ -532,17 +565,6 @@
 .dvs-choice-desc {
   color: var(--text-muted);
   font-size: var(--font-ui-small);
-}
-
-.dvs-choice-badge {
-  position: absolute;
-  top: var(--size-4-2);
-  right: var(--size-4-2);
-  font-size: var(--font-ui-smaller);
-  color: var(--text-on-accent);
-  background: var(--interactive-accent);
-  border-radius: var(--radius-l);
-  padding: 0 var(--size-4-2);
 }
 
 .dvs-conflict-actions {

@@ -1,4 +1,5 @@
 import { Platform, TFile, TFolder, Vault, normalizePath } from "obsidian";
+import { t } from "./strings";
 
 const TEXT_EXTENSIONS = new Set([
   "md",
@@ -109,13 +110,13 @@ export function unstorableReason(path: string): string | undefined {
   const system = Platform.isWin ? "Windows" : "Android";
   // Windows also opens hidden folders by a short name: “OBSIDI~1” can be `.obsidian`, where plugins live.
   if (Platform.isWin && /^[^./]{1,8}~\d+\//.test(path)) {
-    return `Windows could mistake the folder “${path.split("/")[0]}” for a hidden one. Rename the folder on another device; it stays safe in the cloud.`;
+    return t("windowsCouldMistakeTheFolderFor", { value: path.split("/")[0] });
   }
   for (const part of path.split("/")) {
     const char = /[<>:"|?*]/.exec(part)?.[0];
-    if (char) return `${system} does not allow “${char}” in file names. Rename the file on another device; it stays safe in the cloud.`;
+    if (char) return t("doesNotAllowInFileNames", { system, char });
     if (Platform.isWin && (/[. ]$/.test(part) || WINDOWS_RESERVED.test(part))) {
-      return `Windows does not allow the name “${part}”. Rename the file on another device; it stays safe in the cloud.`;
+      return t("windowsDoesNotAllowTheName", { part });
     }
   }
   return undefined;
@@ -144,7 +145,7 @@ async function ensureAdapterFolder(vault: Vault, path: string): Promise<void> {
     try {
       if (!(await vault.adapter.exists(current))) await vault.adapter.mkdir(current);
     } catch {
-      if (!(await vault.adapter.exists(current))) throw new Error(`Unable to create folder: ${current}`);
+      if (!(await vault.adapter.exists(current))) throw new Error(t("theFolderCouldNotBeCreated", { current }));
     }
   }
 }
@@ -162,7 +163,7 @@ export async function ensureFolder(vault: Vault, path: string): Promise<void> {
     current = current ? `${current}/${part}` : part;
     const existing = vault.getAbstractFileByPath(current);
     if (existing instanceof TFolder) continue;
-    if (existing) throw new Error(`Path collision: ${current} is a file, not a folder.`);
+    if (existing) throw new Error(t("aFolderNamedIsNeededBut", { current }));
     try {
       await vault.createFolder(current);
     } catch (error) {
@@ -191,7 +192,7 @@ export async function writeVaultFileStrict(vault: Vault, path: string, data: str
   const folder = parentFolder(normalized);
   if (folder) await ensureFolder(vault, folder);
   const existing = vault.getAbstractFileByPath(normalized);
-  if (existing instanceof TFolder) throw new Error("A folder with the same name is in the way.");
+  if (existing instanceof TFolder) throw new Error(t("aFolderHasTheSameName"));
   if (existing instanceof TFile) {
     if (typeof content === "string") await vault.modify(existing, content);
     else await vault.modifyBinary(existing, content);
@@ -202,7 +203,7 @@ export async function writeVaultFileStrict(vault: Vault, path: string, data: str
     else await vault.createBinary(normalized, content);
   } catch (error) {
     if (/already exists/i.test(error instanceof Error ? error.message : String(error))) {
-      throw new Error("Another file has the same name with different upper or lower case letters. Rename one of them.");
+      throw new Error(t("anotherFileHasTheSameName"));
     }
     throw error;
   }
@@ -218,7 +219,7 @@ export async function writeVaultFile(vault: Vault, path: string, data: string | 
     return;
   }
   if (depth >= MAX_WRITE_COLLISION_RETRIES) {
-    throw new Error(`Drive Vault Sync: giving up writing "${path}" after ${depth} rename attempts`);
+    throw new Error(t("thereAreTooManyCopiesOf", { path }));
   }
   const folder = parentFolder(normalized);
   try {

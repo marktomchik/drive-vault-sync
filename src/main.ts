@@ -2,6 +2,8 @@ import { Notice, Platform, Plugin, TAbstractFile, TFile, moment, normalizePath, 
 import { GoogleAuth, canUseBrowserFlow, hasFullDriveScope } from "./auth";
 import { decodeTransferPayload } from "./authTransfer";
 import { GoogleDriveClient } from "./drive";
+import { explainError } from "./errors";
+import { GoogleApiError } from "./googleRequest";
 import {
   EXTERNAL_IMPORT_LIMIT,
   ExternalPathResolver,
@@ -25,6 +27,7 @@ import {
   chooseRemoteCleanupCandidates,
   confirmAuthImport,
   confirmDangerAction,
+  confirmFirstSync,
   confirmResetIndex,
   isDecisionModalOpen,
   showAuthImportModal
@@ -36,7 +39,8 @@ import { GoogleDriveProvider } from "./provider";
 import { RequestQueue } from "./queue";
 import { LocalVaultScanner } from "./scanner";
 import { DriveVaultSyncSettingTab } from "./settings";
-import { EDIT_QUIET_MS, SyncEngine, TransferFailure } from "./sync";
+import { SetupWizardModal } from "./setupWizard";
+import { EDIT_QUIET_MS, FirstSyncPreview, SyncEngine, TransferFailure } from "./sync";
 import {
   BackupMeta,
   DEFAULT_SETTINGS,
@@ -54,6 +58,7 @@ import {
   defaultIgnoredPaths
 } from "./types";
 import { createLogger, ensureFolder, ignoredPatternsFromSettings, isIgnored, sanitizeLogValue, sleep } from "./utils";
+import { t } from "./strings";
 
 const SYNC_LOG_PATH = ".sync/drive-vault-sync.log";
 const MAX_SYNC_LOG_BYTES = 512 * 1024;
@@ -68,11 +73,13 @@ const DEFERRED_RETRY_MS = EDIT_QUIET_MS + 3000;
 const EXTERNAL_POLL_INTERVAL_MS = 60000;
 /** Folder name used by earlier releases; settings and sign-in are imported from it once. */
 const LEGACY_PLUGIN_ID = "google-drive-vault-sync";
-const SETTINGS_UNREADABLE = "The Drive Vault Sync settings file (data.json) is unreadable, so syncing is stopped to protect your notes. Restart Obsidian; if that does not help, reinstall the plugin and sign in again.";
+const SETTINGS_UNREADABLE = t("theDriveVaultSyncSettingsFile");
 
 export default class DriveVaultSyncPlugin extends Plugin {
   settings: DriveVaultSyncSettings = { ...DEFAULT_SETTINGS };
   pluginData: PluginData = {};
+  /** True until the first save: nothing has been set up in this vault yet. */
+  private isNewInstall = false;
   queue = new RequestQueue(DEFAULT_SETTINGS.requestConcurrency);
   auth!: GoogleAuth;
   drive!: GoogleDriveClient;
@@ -98,6 +105,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
   private lastResumeCheckAt = 0;
   private ribbonEl?: HTMLElement;
   private progressModal?: SyncProgressModal;
+  private setupWizard?: SetupWizardModal;
   private syncTimer?: number;
   private cloudWatchTimer?: number;
   private debounceTimer?: number;
@@ -218,14 +226,14 @@ export default class DriveVaultSyncPlugin extends Plugin {
     this.statusBarEl.addClass("dvs-status-bar");
     this.statusBarEl.setAttribute("aria-label-position", "top");
     this.statusBarEl.addEventListener("click", () => this.handleStatusBarClick());
-    this.ribbonEl = this.addRibbonIcon("cloud", "Sync with Google Drive", () => this.handleStatusBarClick());
+    this.ribbonEl = this.addRibbonIcon("cloud", t("syncWithGoogleDrive"), () => this.handleStatusBarClick());
     this.updateStatusBar();
     this.registerObsidianProtocolHandler("drive-vault-sync", (params) => {
       if (typeof params.payload === "string" && params.payload) void this.handleAuthImport(params.payload);
     });
 
     if (this.importedFromLegacy) {
-      new Notice("Drive Vault Sync imported your settings and Google sign-in from the previous version. Turn off the old copy of the plugin in Settings → Community plugins so the two don't sync at the same time.", 0);
+      new Notice(t("driveVaultSyncImportedYourSettings"), 0);
     }
 
     this.app.workspace.onLayoutReady(() => void this.afterLayoutReady());
@@ -234,7 +242,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
   private createAuth() {
     this.auth = this.newAuth((data) => this.savePluginData(data), async () => {
       await this.markDisconnected();
-      new Notice("Google Drive session expired. Please reconnect.");
+      new Notice(t("googleNoLongerAcceptsThisSign"), 0);
     });
     this.auth.beforeReplace = () => this.waitUntilIdle();
     this.auth.setAuth(this.pluginData.auth);
@@ -253,6 +261,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
   }
 
   private async afterLayoutReady() {
+    if (this.isNewInstall) this.openSetupWizard();
     void this.refreshAccountLabel();
     if (this.settings.syncOnStartup && this.getStoredAuth() && this.isInitialSyncCompleted()) {
       await this.appendSyncLog("startup-sync-scheduled", { delayMs: STARTUP_SYNC_DELAY_MS });
@@ -284,6 +293,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
       void this.flushPluginData();
     }
     this.progressModal?.close();
+    this.setupWizard?.close();
     this.mobileProgressNotice?.hide();
   }
 
@@ -326,13 +336,13 @@ export default class DriveVaultSyncPlugin extends Plugin {
       const data = await parse(path);
       if (!data) continue;
       this.cachedRawData = data;
-      if (hasDataFile && path !== this.dataFilePath) new Notice("Drive Vault Sync: the settings file was damaged, so the last good copy was restored.");
+      if (hasDataFile && path !== this.dataFilePath) new Notice(t("driveVaultSyncTheSettingsFile"));
       return data;
     }
     try {
       if (await adapter.exists(this.dataFilePath)) {
         this.dataLoadFailed = true;
-        new Notice("Drive Vault Sync: the settings file is unreadable and no backup was found. Nothing will be saved until it is fixed, so it is not overwritten.", 0);
+        new Notice(t("driveVaultSyncTheSettingsFile2"), 0);
         return null;
       }
     } catch {
@@ -353,6 +363,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
 
   async loadSettings() {
     const data = await this.readVaultDataFile();
+    this.isNewInstall = data === null && !this.dataLoadFailed;
     const defaultsIgnored = defaultIgnoredPaths(this.app.vault.configDir, this.pluginDir);
     const settings: DriveVaultSyncSettings = {
       ...DEFAULT_SETTINGS,
@@ -506,12 +517,24 @@ export default class DriveVaultSyncPlugin extends Plugin {
       await session.done;
     }
     await this.appendSyncLog("google-connected", { fullDriveAccess: this.hasFullDriveAccess() });
+    await this.finishConnecting();
+  }
+
+  /** The part after the sign-in itself; can be repeated when Google Drive did not answer yet. */
+  async finishConnecting() {
     await this.drive.test();
     await this.refreshAccountLabel();
     await this.setSyncStatus({ state: "idle" });
-    new Notice(`Google Drive connected${this.accountLabel ? ` as ${this.accountLabel}` : ""}.`);
+    new Notice(this.accountLabel ? t("googleDriveConnectedAs", { accountLabel: this.accountLabel }) : t("googleDriveConnected"));
+    this.setupWizard?.close();
     this.onConnectionChange?.();
     await this.promptForInitialSyncIfNeeded();
+  }
+
+  openSetupWizard() {
+    this.setupWizard?.close();
+    this.setupWizard = new SetupWizardModal(this.app, this);
+    this.setupWizard.open();
   }
 
   /** Browser sign-in is used whenever a "Desktop app" client is configured on a computer. */
@@ -529,9 +552,9 @@ export default class DriveVaultSyncPlugin extends Plugin {
     const revoked = choice === "device" || await this.auth.revoke();
     await this.markDisconnected();
     if (revoked) {
-      new Notice("Google Drive disconnected.");
+      new Notice(t("googleDriveDisconnected"));
     } else {
-      new Notice("Disconnected here, but Google could not be reached, so the access itself still exists. Remove it at myaccount.google.com/connections.", 0);
+      new Notice(t("disconnectedHereButGoogleCouldNot"), 0);
     }
     await this.setSyncStatus({ state: "disconnected" });
     this.onConnectionChange?.();
@@ -540,7 +563,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
   showAuthExportModal() {
     const auth = this.getStoredAuth();
     if (!auth) {
-      new Notice("Connect Google Drive first.");
+      new Notice(t("googleDriveIsNotConnectedOpen"));
       return;
     }
     // Sign-ins from 1.0.x do not name their OAuth client; the other device needs it to stay signed in.
@@ -553,11 +576,11 @@ export default class DriveVaultSyncPlugin extends Plugin {
     try {
       payload = decodeTransferPayload(rawPayload);
     } catch {
-      new Notice("This QR code is not a valid sign-in code.");
+      new Notice(t("thisIsNotACompleteSign"));
       return;
     }
     if (!payload.encrypted) {
-      new Notice("This sign-in code has no password, so it is not accepted. Update the plugin on the other device and create a new code there.", 0);
+      new Notice(t("thisSignInCodeHasNo"), 0);
       return;
     }
     const imported = await showAuthImportModal(this.app, payload);
@@ -569,17 +592,18 @@ export default class DriveVaultSyncPlugin extends Plugin {
     const account = await candidate.getAccountLabel();
     const auth = candidate.getAuth();
     if (!account || !auth) {
-      new Notice("Could not check which Google account this code belongs to, so nothing was changed. Check the internet connection, or create a new code on the other device.", 0);
+      new Notice(t("couldNotCheckWhichGoogleAccount"), 0);
       return;
     }
-    const current = this.getStoredAuth() ? this.accountLabel ?? await this.auth.getAccountLabel() ?? "another account" : undefined;
+    const current = this.getStoredAuth() ? this.accountLabel ?? await this.auth.getAccountLabel() ?? t("anotherAccount") : undefined;
     if (!(await confirmAuthImport(this.app, account, current))) return;
     await this.waitUntilIdle();
     this.auth.setAuth(auth);
     await this.savePluginData({ auth });
     await this.refreshAccountLabel();
     await this.setSyncStatus({ state: "idle" });
-    new Notice("Signed in to Google Drive.");
+    new Notice(t("signedInToGoogleDrive"));
+    this.setupWizard?.close();
     this.onConnectionChange?.();
     await this.promptForInitialSyncIfNeeded();
   }
@@ -631,23 +655,23 @@ export default class DriveVaultSyncPlugin extends Plugin {
       void this.saveSettings();
     }
     new Notice(desktop
-      ? "Drive Vault Sync: notes that other apps add to the vault folder in Google Drive can't be seen with this sign-in (limited access). Open Settings → Drive Vault Sync and sign in through the browser with the “Desktop app” client and full access to download them."
-      : "Drive Vault Sync: this phone uses limited Google access, so notes added by other apps arrive here after the computer imports them. To import them here too, sign in on the computer through the browser, then use “Sign in on another device”.", 20000);
+      ? t("driveVaultSyncNotesThatOther")
+      : t("driveVaultSyncThisPhoneUses"), 20000);
   }
 
   private handleExternalHeld(count: number) {
     if (!this.externalImportHeld) {
-      new Notice(`Drive Vault Sync: ${count} files added outside Obsidian are waiting. That is more than ${EXTERNAL_IMPORT_LIMIT}, so nothing was imported. Run “Preview files added outside Obsidian” to review them.`, 0);
+      new Notice(t("driveVaultSyncFilesAddedOutside", { count, limit: EXTERNAL_IMPORT_LIMIT }), 0);
     }
     this.externalImportHeld = true;
   }
 
   async previewExternalImport() {
     if (!this.hasFullDriveAccess()) {
-      new Notice("This sign-in only sees files the plugin created. Sign in with full access in the plugin settings (desktop) to see files added by other apps.", 8000);
+      new Notice(t("thisSignInOnlySeesFiles"), 8000);
       return;
     }
-    const notice = new Notice("Looking for files added outside Obsidian…", 0);
+    const notice = new Notice(t("lookingForFilesAddedOutsideObsidian"), 0);
     try {
       const state = await this.drive.loadRemoteState(this.settings.remoteFolderName, this.getVaultId());
       const knownIds = new Set(Object.values(state.manifest.files).map((file) => file.driveFileId));
@@ -669,7 +693,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
       new ExternalPreviewModal(this.app, preview, this.settings.externalImportMode === "on", (count) => this.approveExternalImport(count)).open();
     } catch (error) {
       notice.hide();
-      new Notice(`Preview failed: ${error instanceof Error ? error.message : String(error)}`);
+      new Notice(t("previewFailed", { error: explainError(error) }));
       await this.appendSyncLog("external-import-preview-failed", this.errorDetails(error));
     }
   }
@@ -728,19 +752,19 @@ export default class DriveVaultSyncPlugin extends Plugin {
 
   async createManualBackup(label: string): Promise<void> {
     await this.syncEngine.createManualBackup(label);
-    new Notice(`Backup “${label}” created.`);
+    new Notice(t("backupCreated", { label }));
     this.requestStatusRefresh();
   }
 
   async restoreFromBackup(backup: BackupMeta): Promise<void> {
     await this.syncEngine.restoreFromBackup(backup.fileId);
-    new Notice(`Restored from the backup of ${new Date(backup.createdAt).toLocaleString()}. The restored files will be synced to your other devices.`);
+    new Notice(t("restoredFromTheBackupOfThe", { time: new Date(backup.createdAt).toLocaleString() }));
     this.afterLocalRestore();
   }
 
   async restoreFileFromBackup(backup: BackupMeta, path: string): Promise<void> {
     await this.syncEngine.restoreFileFromBackup(backup.fileId, path);
-    new Notice(`Restored ${path}.`);
+    new Notice(t("restored", { path }));
     this.afterLocalRestore();
   }
 
@@ -787,7 +811,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
     }
     if (!this.getStoredAuth()) {
       await this.appendSyncLog("sync-skipped-disconnected", { manual });
-      if (manual) new Notice("Connect Google Drive in the Drive Vault Sync settings first.");
+      if (manual) new Notice(t("googleDriveIsNotConnectedOpen"));
       await this.setSyncStatus({ state: "disconnected" });
       return;
     }
@@ -818,7 +842,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
       await this.appendSyncLog("sync-finished", summary);
       if (summary?.deferred) this.scheduleDeferredRetry(summary.deferred);
     } catch (error) {
-      new Notice(`Google Drive sync failed: ${error instanceof Error ? error.message : String(error)}`);
+      new Notice(t("googleDriveSyncFailed", { error: explainError(error) }));
       this.log("Sync failed", error instanceof Error ? error.message : String(error));
       await this.appendSyncLog("sync-error", this.errorDetails(error));
       await this.recordSyncError(error);
@@ -887,7 +911,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
 
   async openDailyNoteSafely() {
     if (!this.getStoredAuth()) {
-      new Notice("Connect Google Drive first.");
+      new Notice(t("googleDriveIsNotConnectedOpen"));
       return;
     }
     if (this.isInitialSyncCompleted()) await this.syncNow(false);
@@ -922,15 +946,15 @@ export default class DriveVaultSyncPlugin extends Plugin {
 
   async cleanRemoteDuplicates() {
     if (this.isBusy()) {
-      new Notice("Wait for the current sync to finish first.");
+      new Notice(t("waitForTheCurrentSyncTo"));
       return;
     }
     if (!this.getStoredAuth()) {
-      new Notice("Connect Google Drive first.");
+      new Notice(t("googleDriveIsNotConnectedOpen"));
       return;
     }
     await this.appendSyncLog("remote-cleanup-start");
-    const notice = new Notice("Scanning the Google Drive folder…", 0);
+    const notice = new Notice(t("scanningTheGoogleDriveFolder"), 0);
     try {
       const state = await this.drive.loadRemoteState(this.settings.remoteFolderName, this.getVaultId());
       const remoteFiles = await this.drive.listVaultFiles(state.filesFolderId);
@@ -964,7 +988,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
         orphans: candidates.filter((item) => item.reason === "orphan").length
       });
       if (candidates.length === 0) {
-        new Notice("No leftover files found — Google Drive is clean.");
+        new Notice(t("noLeftoverFilesFoundGoogleDrive"));
         return;
       }
       const selected = await chooseRemoteCleanupCandidates(this.app, candidates);
@@ -972,20 +996,21 @@ export default class DriveVaultSyncPlugin extends Plugin {
         await this.appendSyncLog("remote-cleanup-cancelled", { candidates: candidates.length });
         return;
       }
-      const progress = new Notice(`Moving 0 of ${selected.length} files to the Google Drive trash…`, 0);
+      const movingText = (done: number) => t("movingOfFilesToTheGoogle", { done, count: selected.length });
+      const progress = new Notice(movingText(0), 0);
       let done = 0;
       for (const candidate of selected) {
         await this.drive.trashFile(candidate.id);
         done += 1;
-        progress.setMessage(`Moving ${done} of ${selected.length} files to the Google Drive trash…`);
+        progress.setMessage(movingText(done));
       }
       progress.hide();
       await this.appendSyncLog("remote-cleanup-finished", { trashed: selected.length });
-      new Notice(`Moved ${selected.length} leftover file${selected.length === 1 ? "" : "s"} to the Google Drive trash.`);
+      new Notice(t("movedLeftoverToTheGoogleDrive", { count: selected.length }));
     } catch (error) {
       notice.hide();
       await this.appendSyncLog("remote-cleanup-error", this.errorDetails(error));
-      new Notice(error instanceof Error ? error.message : "Google Drive cleanup failed.");
+      new Notice(explainError(error));
     }
   }
 
@@ -1007,12 +1032,12 @@ export default class DriveVaultSyncPlugin extends Plugin {
     }
   }
 
-  private async resetLocalFromCloud(keepLocalPaths: string[]) {
+  private async resetLocalFromCloud(keepLocalPaths: string[], trashLocalPaths?: string[]) {
     this.requireConnected();
     await this.setSyncStatus({ ...this.pluginData.syncStatus, state: "syncing", lastStartedAt: Date.now(), lastError: undefined });
     this.openProgressModal();
     try {
-      const summary = await this.syncEngine.resetLocalFromCloud(keepLocalPaths);
+      const summary = await this.syncEngine.resetLocalFromCloud(keepLocalPaths, trashLocalPaths);
       await this.recordSyncSuccess(summary);
       await this.markInitialSyncCompleted();
     } catch (error) {
@@ -1033,28 +1058,28 @@ export default class DriveVaultSyncPlugin extends Plugin {
 
   async confirmAndResetCloudFromLocal() {
     if (this.isBusy()) {
-      new Notice("Wait for the current sync to finish first.");
+      new Notice(t("waitForTheCurrentSyncTo"));
       return;
     }
     const confirmed = await confirmDangerAction(
       this.app,
-      "Replace the cloud copy with this vault?",
-      "The cloud copy becomes identical to this vault. Changed and missing files are backed up first, and the old versions go to the Google Drive trash. On their next sync your other devices take over the result; files changed there meanwhile are kept.",
-      "Replace cloud copy"
+      t("replaceTheCloudCopyWithThis"),
+      t("theCloudCopyBecomesIdenticalTo"),
+      t("replaceCloudCopy")
     );
     if (confirmed) await this.resetCloudFromLocal();
   }
 
   async confirmAndResetLocalFromCloud() {
     if (this.isBusy()) {
-      new Notice("Wait for the current sync to finish first.");
+      new Notice(t("waitForTheCurrentSyncTo"));
       return;
     }
     const confirmed = await confirmDangerAction(
       this.app,
-      "Replace this vault with the cloud copy?",
-      "Files on this device are overwritten with the versions from Google Drive (changed files are backed up first). Next, you can choose which files that exist only on this device should be kept.",
-      "Continue"
+      t("replaceThisVaultWithTheCloud"),
+      t("filesOnThisDeviceAreOverwritten"),
+      t("continue")
     );
     if (!confirmed) return;
     const localOnlyPaths = await this.listLocalOnlyPaths();
@@ -1065,12 +1090,12 @@ export default class DriveVaultSyncPlugin extends Plugin {
 
   async resetLocalSyncIndex() {
     if (this.isBusy()) {
-      new Notice("Wait for the current sync to finish first.");
+      new Notice(t("waitForTheCurrentSyncTo"));
       return;
     }
     if (!(await confirmResetIndex(this.app))) return;
     await this.savePluginData({ index: {}, localManifest: undefined, cloudLink: undefined, pendingWrites: {} });
-    new Notice("The sync state of this device was reset. The next sync compares every file.");
+    new Notice(t("theSyncStateOfThisDevice"));
   }
 
   configureTimers() {
@@ -1150,42 +1175,42 @@ export default class DriveVaultSyncPlugin extends Plugin {
   private registerCommands() {
     this.addCommand({
       id: "preview-external-files",
-      name: "Preview files added outside Obsidian (dry run)",
+      name: t("previewFilesAddedOutsideObsidianDry"),
       icon: "search",
       callback: () => void this.previewExternalImport()
     });
     this.addCommand({
       id: "sync-now",
-      name: "Sync now",
+      name: t("syncNow"),
       icon: "refresh-cw",
       callback: () => void this.syncNow(true)
     });
     this.addCommand({
       id: "show-sync-progress",
-      name: "Show sync progress",
+      name: t("showSyncProgress"),
       icon: "list-checks",
       callback: () => this.openProgressModal()
     });
     this.addCommand({
       id: "show-failed-files",
-      name: "Show files that failed to sync",
+      name: t("showFilesThatFailedToSync"),
       icon: "alert-circle",
       callback: () => this.openSyncFailuresModal()
     });
     this.addCommand({
       id: "open-sync-log",
-      name: "Open sync log",
+      name: t("openSyncLog"),
       icon: "scroll-text",
       callback: () => this.openSyncLogModal()
     });
     this.addCommand({
       id: "connect-google-drive",
-      name: "Connect Google Drive",
-      callback: () => void this.connectGoogleDrive().catch((error) => new Notice(error instanceof Error ? error.message : String(error)))
+      name: t("connectGoogleDrive"),
+      callback: () => void this.connectGoogleDrive().catch((error) => new Notice(explainError(error)))
     });
     this.addCommand({
       id: "disconnect-google-drive",
-      name: "Disconnect Google Drive",
+      name: t("disconnectGoogleDrive"),
       checkCallback: (checking) => {
         if (!this.getStoredAuth()) return false;
         if (!checking) void this.disconnectGoogleDrive();
@@ -1194,18 +1219,18 @@ export default class DriveVaultSyncPlugin extends Plugin {
     });
     this.addCommand({
       id: "open-daily-note-after-sync",
-      name: "Sync, then open today's daily note",
+      name: t("syncThenOpenTodaysDailyNote"),
       icon: "calendar-check",
       callback: () => void this.openDailyNoteSafely()
     });
     this.addCommand({
       id: "clean-remote-duplicates",
-      name: "Clean up leftover files in Google Drive",
+      name: t("cleanUpLeftoverFilesInGoogle"),
       callback: () => void this.cleanRemoteDuplicates()
     });
     this.addCommand({
       id: "reset-local-sync-index",
-      name: "Forget the sync state of this device",
+      name: t("forgetTheSyncStateOfThis"),
       callback: () => void this.resetLocalSyncIndex()
     });
   }
@@ -1283,21 +1308,23 @@ export default class DriveVaultSyncPlugin extends Plugin {
   }
 
   private getDeviceName(): string {
-    return this.settings.deviceName.trim() || `Device ${this.getDeviceId().slice(0, 6)}`;
+    const shortId = this.getDeviceId().slice(0, 6);
+    return this.settings.deviceName.trim() || t("device", { shortId });
   }
 
   private ensureDeviceIdentity() {
     const deviceId = this.getDeviceId();
     if (!this.settings.deviceName.trim()) {
-      const kind = Platform.isMobile ? (Platform.isTablet ? "Tablet" : "Phone") : Platform.isMacOS ? "Mac" : Platform.isWin ? "Windows PC" : "Computer";
-      this.settings.deviceName = `${kind} ${deviceId.slice(0, 4)}`;
+      const shortId = deviceId.slice(0, 4);
+      const kind = Platform.isMobile ? (Platform.isTablet ? t("tablet") : t("phone")) : Platform.isMacOS ? t("mac") : Platform.isWin ? t("windowsPc") : t("computer");
+      this.settings.deviceName = `${kind} ${shortId}`;
       void this.saveSettings();
     }
   }
 
   private requireConnected() {
     if (this.dataLoadFailed) throw new Error(SETTINGS_UNREADABLE);
-    if (!this.getStoredAuth()) throw new Error("Connect Google Drive first.");
+    if (!this.getStoredAuth()) throw new Error(t("googleDriveIsNotConnectedOpen"));
   }
 
   isInitialSyncCompleted(): boolean {
@@ -1307,57 +1334,87 @@ export default class DriveVaultSyncPlugin extends Plugin {
   async promptForInitialSyncIfNeeded() {
     if (!this.getStoredAuth() || this.isInitialSyncCompleted()) return;
     const direction = await chooseInitialSyncDirection(this.app);
-    if (!direction) {
-      new Notice("Syncing is paused until you choose how to start. You can do it later in the Drive Vault Sync settings.");
-      this.onConnectionChange?.();
-      return;
+    if (!direction) return this.postponeInitialSync();
+    try {
+      await this.runInitialSync(direction);
+    } catch (error) {
+      new Notice(explainError(error), 0);
     }
-    await this.runInitialSync(direction);
   }
 
-  async runInitialSync(direction: InitialSyncDirection) {
-    if (!this.getStoredAuth()) {
-      new Notice("Connect Google Drive first.");
-      await this.setSyncStatus({ state: "disconnected" });
-      return;
-    }
+  private postponeInitialSync() {
+    new Notice(t("syncingIsPausedUntilYouChoose"));
+    this.onConnectionChange?.();
+  }
+
+  /** Counts first, shows account, folder and numbers, and changes files only after a yes. */
+  async runInitialSync(direction: InitialSyncDirection): Promise<void> {
+    this.requireConnected();
     if (this.isInitialSyncCompleted()) {
-      new Notice("This device is already syncing.");
+      new Notice(t("thisDeviceIsAlreadySyncing"));
       return;
     }
-    if (direction === "local-to-cloud") {
-      const localFiles = this.app.vault.getFiles().filter((file) => !this.isIgnoredBySettings(file.path)).length;
-      const confirmed = await confirmDangerAction(
+    if (this.isBusy()) {
+      new Notice(t("waitForTheCurrentSyncTo"));
+      return;
+    }
+    const counting = new Notice(t("countingTheFilesNothingIsChanged"), 0);
+    let preview: FirstSyncPreview;
+    try {
+      preview = await this.syncEngine.previewFirstSync(direction);
+      if (!this.accountLabel) await this.refreshAccountLabel();
+    } finally {
+      counting.hide();
+    }
+    const folder = this.settings.remoteFolderName;
+    if (direction === "local-to-cloud" && preview.cloudFiles > 0) {
+      const download = await confirmDangerAction(
         this.app,
-        "Upload this vault to Google Drive?",
-        `${localFiles} files are uploaded to the folder “${this.settings.remoteFolderName}” in your Google Drive. Nothing changes in this vault. If the folder already holds a synced vault, the upload stops and nothing is replaced.`,
-        "Upload this vault"
+        t("googleDriveAlreadyHoldsAVault"),
+        t("theFolderAlreadyHasASynced", { folder, cloudFiles: preview.cloudFiles }),
+        t("downloadInstead")
       );
-      if (confirmed) await this.resetCloudFromLocal(true);
-      return;
+      return download ? this.runInitialSync("cloud-to-local") : this.postponeInitialSync();
     }
-    const comparison = await this.syncEngine.compareWithCloud();
-    if (comparison.looksLikeAnotherVault && !(await confirmDangerAction(
+    if (direction === "cloud-to-local" && preview.cloudFiles === 0) {
+      const upload = await confirmDangerAction(
+        this.app,
+        t("thereIsNothingToDownloadYet"),
+        t("theFolderInThisGoogleDrive", { folder }),
+        t("uploadThisVault")
+      );
+      return upload ? this.runInitialSync("local-to-cloud") : this.postponeInitialSync();
+    }
+    if (direction === "cloud-to-local" && preview.looksLikeAnotherVault && !(await confirmDangerAction(
       this.app,
-      "This looks like a different vault",
-      `Google Drive holds ${comparison.cloudFiles} files and this vault ${comparison.localFiles}, but only ${comparison.common} have the same name. Going on mixes two vaults. To keep them apart, cancel and choose another Google Drive folder name for this vault in the settings.`,
-      "Mix them anyway"
-    ))) {
-      this.onConnectionChange?.();
-      return;
+      t("thisLooksLikeADifferentVault"),
+      t("googleDriveHoldsFilesAndThis", { cloudFiles: preview.cloudFiles, localFiles: preview.localFiles, common: preview.common }),
+      t("mixThemAnyway")
+    ))) return this.postponeInitialSync();
+
+    let keep: string[] = [];
+    if (direction === "cloud-to-local" && preview.localOnly.length > 0) {
+      const chosen = await chooseLocalFilesToKeep(this.app, preview.localOnly);
+      if (chosen === null) return this.postponeInitialSync();
+      keep = chosen;
     }
-    const localOnlyPaths = await this.listLocalOnlyPaths();
-    if (localOnlyPaths.length > 0) {
-      const keepPaths = await chooseLocalFilesToKeep(this.app, localOnlyPaths);
-      if (keepPaths === null) {
-        new Notice("Syncing is paused until you choose how to start. You can do it later in the Drive Vault Sync settings.");
-        this.onConnectionChange?.();
-        return;
-      }
-      await this.resetLocalFromCloud(keepPaths);
-      return;
-    }
-    await this.resetLocalFromCloud([]);
+    const kept = new Set(keep);
+    const trash = direction === "cloud-to-local" ? preview.localOnly.filter((path) => !kept.has(path)) : [];
+    const confirmed = await confirmFirstSync(this.app, {
+      direction,
+      account: this.accountLabel,
+      folder,
+      download: preview.download,
+      replace: preview.replace,
+      same: preview.same,
+      unstorable: preview.unstorable,
+      upload: direction === "cloud-to-local" ? keep.length : preview.upload,
+      trash: trash.length,
+      backups: this.settings.backupEnabled
+    });
+    if (!confirmed) return this.postponeInitialSync();
+    if (direction === "local-to-cloud") await this.resetCloudFromLocal(true);
+    else await this.resetLocalFromCloud(keep, trash);
   }
 
   private async markInitialSyncCompleted() {
@@ -1383,7 +1440,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
     if (this.syncEngine?.getProgress().active || !this.getStoredAuth() || !this.isInitialSyncCompleted()) {
       if (!this.getStoredAuth() || !this.isInitialSyncCompleted()) {
         void this.promptForInitialSyncIfNeeded();
-        if (!this.getStoredAuth()) new Notice("Open Settings → Drive Vault Sync to connect Google Drive.");
+        if (!this.getStoredAuth()) this.openSetupWizard();
         return;
       }
       this.openProgressModal();
@@ -1398,7 +1455,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
       return;
     }
     if (isDecisionModalOpen()) {
-      new Notice("Finish the open sync dialog first.");
+      new Notice(t("finishTheOpenSyncDialogFirst"));
       return;
     }
     this.progressModal = new SyncProgressModal(
@@ -1439,7 +1496,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
       return;
     }
     if (state.total === 0) return;
-    const message = `Syncing with Google Drive: ${state.completed} of ${state.total}`;
+    const message = t("syncingWithGoogleDriveOf", { completed: state.completed, total: state.total });
     if (this.mobileProgressNotice) this.mobileProgressNotice.setMessage(message);
     else this.mobileProgressNotice = new Notice(message, 0);
   }
@@ -1465,29 +1522,29 @@ export default class DriveVaultSyncPlugin extends Plugin {
 
     let icon = "cloud";
     let text = "";
-    let label = "Google Drive: click to sync";
+    let label = t("googleDriveClickToSync");
     if (state === "disconnected") {
       icon = "cloud-off";
-      label = "Google Drive: not connected — open the settings to connect";
+      label = t("googleDriveNotConnectedOpenThe");
     } else if (state === "syncing" && progress) {
       icon = "refresh-cw";
       if (progress.stage === "scanning" && progress.stageTotal > 0) text = `${progressPercent(progress)}%`;
       else if (progress.total > 0) text = `${progress.completed}/${progress.total}`;
-      label = `${progress.operation}: ${progress.stageDetail || STAGE_LABELS[progress.stage]} — click for details`;
+      label = t("clickForDetails", { operation: progress.operation, value: progress.stageDetail || STAGE_LABELS[progress.stage] });
     } else if (state === "error") {
       icon = "alert-circle";
-      text = "Sync error";
-      label = `Google Drive: ${status?.lastError ?? "sync failed"} — click to retry`;
+      text = t("syncError");
+      label = t("googleDriveClickToRetry", { value: status?.lastError ?? t("theLastSyncFailed") });
     } else if (!this.isInitialSyncCompleted()) {
       icon = "cloud-cog";
-      label = "Google Drive: choose how this device starts syncing";
+      label = t("googleDriveChooseHowThisDevice");
     } else if (failures > 0) {
       icon = "alert-triangle";
       text = `${failures}`;
-      label = `Google Drive: ${failures} file${failures === 1 ? "" : "s"} could not be synced — click to sync again`;
+      label = t("googleDriveCouldNotBeSynced", { failures });
     } else if (allSynced) {
       icon = "check-circle";
-      label = `Google Drive: everything synced${status?.lastFinishedAt ? ` (${new Date(status.lastFinishedAt).toLocaleTimeString()})` : ""} — click to sync again`;
+      label = t("googleDriveEverythingSyncedClickTo", { time: status?.lastFinishedAt ? ` (${new Date(status.lastFinishedAt).toLocaleTimeString()})` : "" });
     }
 
     if (this.statusBarEl) {
@@ -1522,7 +1579,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
       state: "error",
       lastStartedAt: this.pluginData.syncStatus?.lastStartedAt,
       lastFinishedAt: Date.now(),
-      lastError: error instanceof Error ? error.message : String(error),
+      lastError: explainError(error),
       lastSummary: this.pluginData.syncStatus?.lastSummary
     });
   }
@@ -1713,6 +1770,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
     return {
       name: error instanceof Error ? error.name : undefined,
       message: error instanceof Error ? error.message : String(error),
+      ...(error instanceof GoogleApiError ? { action: error.action, status: String(error.status), reason: error.reason } : {}),
       stack: error instanceof Error ? error.stack : undefined
     };
   }

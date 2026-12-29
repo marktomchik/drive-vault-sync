@@ -1,3 +1,4 @@
+import { t } from "./strings";
 import {
   SyncActivityCounts,
   SyncActivityKind,
@@ -13,12 +14,12 @@ const MAX_ITEMS = 300;
 const SCAN_EMIT_THROTTLE_MS = 120;
 
 export const STAGE_LABELS: Record<SyncStage, string> = {
-  remote: "Read the cloud index",
-  scanning: "Check this vault for changes",
-  planning: "Compare this vault with the cloud",
-  transferring: "Transfer files",
-  backup: "Create a backup",
-  saving: "Save the sync state"
+  remote: t("readTheCloudIndex"),
+  scanning: t("checkThisVaultForChanges"),
+  planning: t("compareThisVaultWithTheCloud"),
+  transferring: t("transferFiles"),
+  backup: t("createABackup"),
+  saving: t("saveTheSyncState")
 };
 
 export const DEFAULT_STAGES: SyncStage[] = ["remote", "scanning", "planning", "transferring", "backup", "saving"];
@@ -44,7 +45,7 @@ function emptyCounts(): SyncActivityCounts {
 export class SyncProgressTracker {
   private state: SyncProgressState = {
     active: false,
-    operation: "Sync",
+    operation: t("sync"),
     stage: "remote",
     stages: DEFAULT_STAGES,
     stageDetail: "",
@@ -60,13 +61,13 @@ export class SyncProgressTracker {
   constructor(private onChange: (state: SyncProgressState) => void) {}
 
   /** Starts a new run. The previous run's rows stay visible until this is called. */
-  begin(operation = "Sync", stages: SyncStage[] = DEFAULT_STAGES): void {
+  begin(operation = t("sync"), stages: SyncStage[] = DEFAULT_STAGES): void {
     this.state = {
       active: true,
       operation,
       stage: stages[0] ?? "remote",
       stages,
-      stageDetail: "Connecting to Google Drive…",
+      stageDetail: t("connectingToGoogleDrive"),
       stageCompleted: 0,
       stageTotal: 0,
       total: 0,
@@ -98,10 +99,10 @@ export class SyncProgressTracker {
 
   /** Reports progress while the vault is scanned/hashed. */
   setScanProgress(scanned: number, total: number): void {
-    if (this.state.stage !== "scanning") this.setStage("scanning", "Checking this vault for changes…", total);
+    if (this.state.stage !== "scanning") this.setStage("scanning", t("checkingThisVaultForChanges"), total);
     this.state.stageCompleted = scanned;
     this.state.stageTotal = total;
-    this.state.stageDetail = `Checked ${scanned} of ${total} file${total === 1 ? "" : "s"}`;
+    this.state.stageDetail = t("checkedOf", { scanned, total });
     const isFinal = scanned >= total;
     const now = Date.now();
     if (!isFinal && now - this.lastScanEmitAt < SCAN_EMIT_THROTTLE_MS) return;
@@ -111,7 +112,7 @@ export class SyncProgressTracker {
 
   /** Kept for older call sites: switches to the transfer step. */
   startTransferPhase(): void {
-    this.setStage("transferring", "Transferring files…", this.state.total);
+    this.setStage("transferring", t("transferringFiles"), this.state.total);
   }
 
   /** Adds work to the expected file total (the progress bar denominator). */
@@ -235,27 +236,27 @@ export function estimateRemainingMs(state: SyncProgressState): number | undefine
 
 export function activeVerb(kind: SyncActivityKind): string {
   switch (kind) {
-    case "upload": return "Uploading";
-    case "download": return "Downloading";
-    case "delete-local": return "Moving to trash";
-    case "delete-remote": return "Deleting from Google Drive";
-    case "rename": return "Renaming";
-    case "merge": return "Merging";
-    case "conflict": return "Resolving conflict in";
-    case "backup": return "Backing up";
+    case "upload": return t("uploading");
+    case "download": return t("downloading");
+    case "delete-local": return t("movingToTrash");
+    case "delete-remote": return t("deletingFromGoogleDrive");
+    case "rename": return t("renaming");
+    case "merge": return t("merging");
+    case "conflict": return t("resolvingConflictIn");
+    case "backup": return t("backingUp");
   }
 }
 
 export function doneVerb(kind: SyncActivityKind): string {
   switch (kind) {
-    case "upload": return "Uploaded";
-    case "download": return "Downloaded";
-    case "delete-local": return "Moved to trash";
-    case "delete-remote": return "Deleted in cloud";
-    case "rename": return "Renamed";
-    case "merge": return "Merged";
-    case "conflict": return "Conflict";
-    case "backup": return "Backed up";
+    case "upload": return t("uploaded2");
+    case "download": return t("downloaded2");
+    case "delete-local": return t("movedToTrash");
+    case "delete-remote": return t("deletedInCloud");
+    case "rename": return t("renamed2");
+    case "merge": return t("merged2");
+    case "conflict": return t("conflict");
+    case "backup": return t("backedUp2");
   }
 }
 
@@ -274,10 +275,11 @@ export function kindIcon(kind: SyncActivityKind): string {
 
 export function formatDuration(ms: number): string {
   const totalSeconds = Math.max(0, Math.round(ms / 1000));
-  if (totalSeconds < 60) return `${totalSeconds}s`;
+  if (totalSeconds < 60) return t("secondsShort", { seconds: totalSeconds });
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
-  if (minutes < 60) return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+  if (minutes < 60) return t("minS", { minutes, seconds });
   const hours = Math.floor(minutes / 60);
-  return `${hours}h ${String(minutes % 60).padStart(2, "0")}m`;
+  const rest = minutes % 60;
+  return t("hMin", { hours, rest });
 }

@@ -11,33 +11,30 @@ Two-way sync between your Obsidian vault and **your own Google Drive** — on de
 - **Works offline.** Changes made without a connection are queued and sent later.
 - **Problems are visible.** Files that fail to sync are listed with their error and retried automatically; a copyable sync log helps with troubleshooting.
 - **Backups you control.** Automatic backups (only when needed, regularly, or on every sync) plus named full backups that are kept until you delete them. Preview, compare and restore single files or whole backups.
-- **Easy multi-device setup.** Sign in once, then move the sign-in to your phone or tablet by scanning a (password-protected) QR code.
-
-> **Note on 1.1.0–1.3.4.** The `main.js` in these releases was a patched bundle, not a build of `src/`. The source has since been restored: `src/` now contains everything 1.3.4 does, and every later release is built from it. [`patches/`](patches/) is kept only as history; nothing uses it.
+- **Easy multi-device setup.** A wizard leads you through the first sign-in; phones and tablets then sign in by scanning a (password-protected) QR code.
+- **English and Ukrainian.** The plugin follows the language of Obsidian. Installation guide in Ukrainian: [INSTALL.uk.md](INSTALL.uk.md).
 
 ## Before you start
 
 - **Back up your vault** before the first sync. Sync software moves and deletes files by design; a bug, an interrupted run or a wrong choice can lose data.
-- You need a Google account and a free **Google OAuth client** (Google requires one per user for apps like this — setup takes about five minutes, see below).
+- You need a Google account and a free **Google key** (an OAuth client) of your own. The wizard helps you create it; you do this once, on a computer.
 - This plugin is not affiliated with Google or Obsidian.
 
 ## Setup
 
-1. Install **Drive Vault Sync** from *Settings → Community plugins* and enable it.
-2. Create the Google OAuth client:
-   1. Open [Google Cloud Console](https://console.cloud.google.com/) and create a project (any name).
-   2. *APIs & Services → Library*: search for **Google Drive API** and enable it.
-   3. *APIs & Services → OAuth consent screen*: choose **External**, fill in the app name and your e-mail, and add your own Google account under **Test users**.
-   4. *APIs & Services → Credentials → Create credentials → OAuth client ID*.
-   5. Application type: **TVs and Limited Input devices**.
-   6. Copy the **Client ID** and **Client secret**.
-3. Open *Settings → Drive Vault Sync*, paste the Client ID and secret, and press **Connect**. Confirm the code Google shows you.
-4. Choose how this device starts:
-   - **Upload this vault** — on your first device.
-   - **Download from Google Drive** — on every other device. You can keep files that exist only on that device.
-5. On your phone or tablet: install the plugin, then on the computer open *Settings → Drive Vault Sync → Sign in on another device* and scan the QR code.
+Start on a computer. A phone or tablet joins afterwards with a QR code.
 
-That's it. The plugin now syncs a few seconds after you stop typing, when Obsidian starts, and whenever another device changes something.
+1. Install the plugin. It is not in Obsidian's plugin list yet, so use [BRAT](https://github.com/TfTHacker/obsidian42-brat): install **BRAT** from *Settings → Community plugins*, then in its settings press **Add beta plugin**, enter `https://github.com/marktomchik/drive-vault-sync`, choose **Latest version** and press **Add plugin**.
+2. The setup wizard opens by itself. You can also start it with *Settings → Drive Vault Sync → Start the setup*.
+   1. **Google key.** The wizard opens [Google's page for personal apps](https://console.cloud.google.com/auth/overview/personal). It creates a project and a key that only your own Google account can use. If it asks for an application type, choose **Desktop app**. Copy the **Client ID** and **Client secret** into the wizard, then make sure the [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com) is enabled for that project.
+   2. **Sign-in.** Your browser opens. Use the account you created the key with.
+   3. **First sync.** Choose **Upload this vault** on your first device and **Download from Google Drive** on every other one.
+3. Before anything is changed, the plugin shows the account, the folder and how many files will be uploaded, downloaded and deleted. Nothing happens until you press **Start syncing**.
+4. On a phone or tablet: install the plugin the same way. On the computer press *Settings → Drive Vault Sync → Sign in on another device* and point the phone's camera at the QR code.
+
+The plugin now syncs a few seconds after you stop typing, when Obsidian starts, and whenever another device changes something.
+
+**Already have a key of the type "TVs and Limited Input devices"?** It keeps working; you don't have to change anything. For a new sign-in with it, use *Settings → Drive Vault Sync → Set up by hand*. If its project is of the type *External* and still in *Testing*, Google ends the sign-in after 7 days: press **Publish app** on the *Audience* page of the Google Auth Platform.
 
 ## Everyday use
 
@@ -59,7 +56,7 @@ That's it. The plugin now syncs a few seconds after you stop typing, when Obsidi
 ## How your data is stored
 
 - Files are uploaded to a folder in your Google Drive (default `ObsidianGoogleDriveSync`) together with an index file that tracks what each device has synced.
-- With the default sign-in (device code) the plugin uses the `drive.file` scope: it can only see files it created itself. Signing in through the browser with a "Desktop app" OAuth client asks for the same limited access, unless you turn on **Allow access to the whole Google Drive**, which lets the plugin import files that other apps put into the vault folder (see *Files added by other apps*).
+- The plugin uses the `drive.file` scope: it can only see files it created itself. Only if you turn on **Allow access to the whole Google Drive** does it ask for full access, which it needs to import files that other apps put into the vault folder (see *Files added by other apps*).
 - Your Google sign-in token and OAuth client secret are stored in the plugin's data file inside your vault's configuration folder. Don't share or commit that file.
 - Conflict copies and diagnostic files are kept in the hidden `.sync/` folder of your vault.
 
@@ -74,13 +71,13 @@ Files changed in the last 14 days are synced first, newest first, so today's not
 
 ## Files added by other apps
 
-Notes that another app (for example an AI assistant or the Google Drive website) puts into the vault folder in Google Drive are downloaded into the vault. This needs full Drive access (browser sign-in with a "Desktop app" client); phones signed in with limited access receive these notes after a computer has imported them.
+Notes that another app (for example an AI assistant or the Google Drive website) puts into the vault folder in Google Drive can be downloaded into the vault. This needs access to the whole Google Drive (browser sign-in with a "Desktop app" key); phones signed in with limited access receive these notes after a computer has imported them.
 
-- **On by default** since 1.3.0 (*Settings → Import files added by other apps*).
+- **Off by default.** Turn it on with *Settings → Import files added by other apps*.
 - A quick check looks at files changed since the last check; **the whole vault folder is listed on every manual sync and every 6 hours**, so nothing is missed.
-- The file is copied into a file the plugin owns. With *Tidy up imported originals* (on by default) the original then goes to the Drive trash, so no duplicates with the same name pile up.
+- The file is copied into a file the plugin owns. With *Tidy up imported originals* (off by default) the original then goes to the Drive trash, so no duplicates with the same name pile up.
 - If the vault's own copy of a note was trashed in Google Drive, a new copy is created instead of writing into the trash.
-- **One file per note** (since 1.3.2, *Keep only the newest copy of a note*, on by default). If Google Drive ends up with several files of the same name for one note — for example because an app saved a new version next to the old one instead of replacing it — the older copies go to the Drive trash once the newest version is in the vault. A copy that is newer than the vault's version is imported first and never trashed. Trashed copies can be restored from the Drive trash for 30 days.
+- **One file per note** (*Keep only the newest copy of a note*, off by default). If Google Drive ends up with several files of the same name for one note — for example because an app saved a new version next to the old one instead of replacing it — the older copies go to the Drive trash once the newest version is in the vault. A copy that is newer than the vault's version is imported first and never trashed. Trashed copies can be restored from the Drive trash for 30 days.
 - More than 50 files at once wait for your review (*Preview files added outside Obsidian*). Local edits are never overwritten — both versions are kept.
 
 ## Excluded files
@@ -100,6 +97,8 @@ npm test        # unit and sync-engine tests
 npm run build   # type-check and production build
 npm run lint    # Obsidian's review rules
 ```
+
+All texts of the interface are in [`src/strings.ts`](src/strings.ts), in English and Ukrainian. The code in `src/` contains everything releases up to 1.3.4 did; [`patches/`](patches/) is kept only as history.
 
 Releases are built by GitHub Actions: when `manifest.json` on `main` has a version without a release, the workflow checks that the version files agree, runs the tests, type check and linter, builds `src/`, creates the tag and publishes the release.
 
