@@ -79,6 +79,8 @@ export type SyncStatus = {
   lastFinishedAt?: number;
   lastDurationMs?: number;
   lastError?: string;
+  /** The last sync stopped because there was no connection, not because something is wrong. */
+  offline?: boolean;
   lastSummary?: SyncSummary;
 };
 
@@ -404,6 +406,8 @@ export type ManualConflictDetails = {
   deviceName: string;
   modifiedAt: number | null;
   changeCount: number;
+  /** Whether the version that is not chosen goes to a backup. */
+  backups: boolean;
 };
 
 export type ManualConflictChoice = "keep-local" | "keep-remote" | "keep-both" | "cancel";

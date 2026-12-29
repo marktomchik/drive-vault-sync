@@ -1,7 +1,7 @@
 import { DriveFile, DriveVaultFile, FOLDER_MIME, GoogleDriveClient } from "./drive";
 import { mimeType } from "./provider";
 import { ExternalAdoptedEntry, LocalFileMeta, RemoteManifest, RemoteState } from "./types";
-import { byteSize, isLikelyText, sha256Hex } from "./utils";
+import { isLikelyText, sha256Hex } from "./utils";
 
 /**
  * Import of files that other apps put into the vault folder in Google Drive.

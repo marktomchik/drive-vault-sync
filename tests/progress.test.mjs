@@ -60,3 +60,18 @@ test("end() keeps rows visible and closes unfinished ones", () => {
   assert.equal(state.error, "Network down");
   assert.equal(state.items[0].status, "error");
 });
+
+test("files that failed stay in the list however many files follow, and their number matches the counter", () => {
+  const tracker = new SyncProgressTracker(() => undefined);
+  tracker.begin();
+  tracker.setStage("transferring", "");
+  for (let index = 0; index < 6; index += 1) tracker.fail(`bad${index}.md`, "HTTP 500", "upload");
+  for (let index = 0; index < 1000; index += 1) tracker.markDone(`good${index}.md`, "upload");
+  tracker.start("cut-off.md", "download");
+  tracker.end("Network down");
+  const state = tracker.getState();
+  assert.equal(state.items.filter((item) => item.status === "error").length, 7);
+  assert.equal(state.counts.error, 7);
+  assert.ok(state.items.length <= 300, `${state.items.length} rows`);
+  assert.equal(state.items[0].path, "cut-off.md");
+});

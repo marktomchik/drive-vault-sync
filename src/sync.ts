@@ -1553,7 +1553,7 @@ export class SyncEngine {
       path, localHash: localMeta.hash, deletedBy: remoteMeta.deviceName ?? remoteMeta.deviceId, deletedAt
     });
     const choice = await showRemoteDeleteConflictModal(
-      this.options.app, path, remoteMeta.deviceName ?? remoteMeta.deviceId ?? t("anotherDevice"), deletedAt
+      this.options.app, path, remoteMeta.deviceName ?? remoteMeta.deviceId ?? t("anotherDevice"), deletedAt, this.options.getBackupEnabled()
     );
     await this.log("sync-engine-delete-conflict-answer", { path, choice });
     if (choice === "keep-local") {
@@ -1622,7 +1622,8 @@ export class SyncEngine {
       remoteText: remoteContent,
       deviceName: remoteMeta.deviceName ?? remoteMeta.deviceId ?? t("anotherDevice"),
       modifiedAt: remoteMeta.mtime ?? remoteMeta.updatedAt ?? null,
-      changeCount: baseText === undefined ? 2 : countChangedLines(baseText, localContent) + countChangedLines(baseText, remoteContent)
+      changeCount: baseText === undefined ? 2 : countChangedLines(baseText, localContent) + countChangedLines(baseText, remoteContent),
+      backups: this.options.getBackupEnabled()
     });
     if (choice === "keep-local") {
       await this.keepCopy(run, path, async () => this.remoteBackupSource(path, remoteMeta, remoteContent));

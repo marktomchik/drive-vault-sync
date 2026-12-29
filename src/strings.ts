@@ -74,8 +74,8 @@ const strings = {
     "Вхід у Google Drive виконано."
   ],
   driveVaultSyncNotesThatOther: [
-    "Drive Vault Sync: notes that other apps add to the vault folder in Google Drive can't be seen with this sign-in (limited access). Open Settings → Drive Vault Sync and turn on “Files added by other apps” to download them.",
-    "Drive Vault Sync: з цим входом (обмежений доступ) не видно нотаток, які інші програми додають у папку сховища на Google Drive. Щоб завантажувати їх, відкрий «Налаштування → Drive Vault Sync» і ввімкни «Файли з інших програм»."
+    "Drive Vault Sync: notes that other apps add to the vault folder in Google Drive can't be seen with this sign-in (limited access). Open Settings → Drive Vault Sync → Advanced and turn on “Files added by other apps” to download them.",
+    "Drive Vault Sync: з цим входом (обмежений доступ) не видно нотаток, які інші програми додають у папку сховища на Google Drive. Щоб завантажувати їх, відкрий «Налаштування → Drive Vault Sync → Додатково» і ввімкни «Файли з інших програм»."
   ],
   driveVaultSyncThisPhoneUses: [
     "Drive Vault Sync: this phone uses limited Google access, so notes added by other apps arrive here after the computer imports them. To import them here too, sign in on the computer through the browser, then use “Sign in on another device”.",
@@ -373,10 +373,6 @@ const strings = {
     "Open the sync log for details.",
     "Подробиці дивись у журналі синхронізації."
   ],
-  syncedButFailed: [
-    "Synced, but {failures} {failures|file|files} failed",
-    "Синхронізовано, але не вдалося {failures} {failures|файл|файли|файлів}"
-  ],
   everythingIsSynced: [
     "Everything is synced",
     "Усе синхронізовано"
@@ -384,10 +380,6 @@ const strings = {
   lastSync: [
     "last sync {time}",
     "остання синхронізація {time}"
-  ],
-  notSyncedYet: [
-    "not synced yet",
-    "ще не синхронізовано"
   ],
   lastRun: [
     "Last run: {list}",
@@ -398,12 +390,12 @@ const strings = {
     "Показати хід"
   ],
   progress: [
-    "Progress",
-    "Хід"
+    "Last run",
+    "Останній хід"
   ],
   failedFiles: [
-    "Failed files ({failures})",
-    "Файли з помилками ({failures})"
+    "Show files ({failures})",
+    "Показати файли ({failures})"
   ],
   syncLog: [
     "Sync log",
@@ -1137,13 +1129,9 @@ const strings = {
     "Close",
     "Закрити"
   ],
-  reviewDeletionsBeforeSyncing: [
-    "Review deletions before syncing",
-    "Перевір видалення перед синхронізацією"
-  ],
   thisSyncWouldDeleteFilesOf: [
-    "This sync would delete {count} files ({percent}% of everything synced) — that is more than your safety limit, so nothing is deleted until you confirm.",
-    "Ця синхронізація видалила б {count} {count|файл|файли|файлів} ({percent}% усього синхронізованого). Це більше за твою межу, тому без підтвердження нічого не видаляється."
+    "That is {percent}% of everything synced, more than your safety limit. Choose what you really want to delete. The rest stays.",
+    "Це {percent}% усього синхронізованого, більше за твою межу. Познач, що справді видалити. Решта залишиться."
   ],
   onThisDeviceTheyGoTo: [
     "{localCount} on this device (they go to the trash and are backed up first)",
@@ -1153,29 +1141,25 @@ const strings = {
     "{remoteCount} in Google Drive (marked as deleted for your other devices)",
     "На Google Drive: {remoteCount} (для інших пристроїв позначаться видаленими)"
   ],
-  turnOnTheFilesYouReally: [
-    "Turn on the files you really want to delete. Everything else is left untouched.",
-    "Познач файли, які справді хочеш видалити. Решта залишиться як є."
-  ],
   deleteOnThisDevice: [
-    "Delete on this device",
-    "Видалити на цьому пристрої"
+    "From this device → to the trash",
+    "З цього пристрою → у кошик"
   ],
   deleteInGoogleDrive: [
-    "Delete in Google Drive",
-    "Видалити на Google Drive"
+    "From Google Drive → marked as deleted",
+    "З Google Drive → позначиться видаленим"
   ],
   deleteSelected: [
-    "Delete selected",
-    "Видалити вибрані"
+    "Delete selected ({count})",
+    "Видалити вибрані ({count})"
   ],
   keepAllFiles: [
     "Keep all files",
     "Залишити всі файли"
   ],
   cancelSync: [
-    "Cancel sync",
-    "Скасувати синхронізацію"
+    "Stop the sync",
+    "Зупинити"
   ],
   inProgress: [
     "{operation} — in progress",
@@ -1226,8 +1210,8 @@ const strings = {
     "Залишилося приблизно {time}"
   ],
   all: [
-    "All ({count})",
-    "Усі ({count})"
+    "Recent ({count})",
+    "Останні ({count})"
   ],
   inProgress2: [
     "In progress ({activeCount})",
@@ -1377,17 +1361,9 @@ const strings = {
     "Syncing stops on this device. Your notes and the copy in Google Drive are not touched, and you can connect again at any time.",
     "Синхронізація на цьому пристрої зупиниться. Нотатки й копія на Google Drive залишаться, під'єднатися знову можна будь-коли."
   ],
-  removeTheAccessAtGoogle: [
-    "Remove the access at Google",
-    "Прибрати доступ у Google"
-  ],
   theSignInStopsWorkingEverywhere: [
-    "The sign-in stops working everywhere. Your other devices have to sign in again. Choose this if a device or a sign-in code got into the wrong hands.",
-    "Вхід перестане діяти всюди, на інших пристроях доведеться увійти знову. Обери це, якщо пристрій або код входу потрапив у чужі руки."
-  ],
-  removeAccess: [
-    "Remove access",
-    "Прибрати доступ"
+    "The access is removed at Google and you have to sign in again everywhere. Choose this if a device or a sign-in code got into the wrong hands.",
+    "Доступ зникне в Google, скрізь доведеться увійти знову. Обери, якщо пристрій або код входу потрапив у чужі руки."
   ],
   onlyThisDevice: [
     "Only this device",
@@ -1396,10 +1372,6 @@ const strings = {
   theSignInIsDeletedHere: [
     "The sign-in is deleted here. Your other devices keep syncing.",
     "Вхід видалиться тут. Інші пристрої синхронізуються далі."
-  ],
-  disconnectHere: [
-    "Disconnect here",
-    "Від'єднати тут"
   ],
   switchToAnotherGoogleAccount: [
     "Switch to another Google account?",
@@ -1502,24 +1474,24 @@ const strings = {
     "Від останньої синхронізації її змінили і цей пристрій, і {deviceName}{time}. Об'єднати правки автоматично не вдалося."
   ],
   keepMine: [
-    "Keep mine",
-    "Залишити мою"
+    "Keep the version from here",
+    "Залишити версію звідси"
   ],
   keepTheirs: [
-    "Keep theirs",
-    "Залишити ту"
+    "Take the version from “{deviceName}”",
+    "Узяти версію з «{deviceName}»"
   ],
   keepBoth: [
     "Keep both",
     "Залишити обидві"
   ],
   showDifferences: [
-    "Show differences",
-    "Показати відмінності"
+    "Show all differences",
+    "Показати всі відмінності"
   ],
   theirVersionComparedWithYours: [
-    "Their version compared with yours.",
-    "Та версія порівняно з твоєю."
+    "“−” is only in the version from “{deviceName}”, “+” is only here.",
+    "«−» є лише у версії з «{deviceName}», «+» — лише тут."
   ],
   hideDifferences: [
     "Hide differences",
@@ -2540,6 +2512,182 @@ const strings = {
   clientIdExample: [
     "Looks like 1234567890-abc….apps.googleusercontent.com",
     "Має вигляд 1234567890-abc….apps.googleusercontent.com"
+  ],
+  googleDriveNoConnection: [
+    "Google Drive: no internet connection — click to try now",
+    "Google Drive: немає інтернету — натисни, щоб спробувати зараз"
+  ],
+  googleDriveDecisionsWaiting: [
+    "Google Drive: {count} {count|note waits|notes wait} for your decision — click to resolve",
+    "Google Drive: {count} {count|нотатка чекає|нотатки чекають|нотаток чекають} на твоє рішення — натисни, щоб вирішити"
+  ],
+  noInternet: [
+    "No internet connection",
+    "Немає інтернету"
+  ],
+  notesAreSafeSyncsByItself: [
+    "Your notes are saved on this device. They sync by themselves as soon as the connection is back.",
+    "Нотатки збережено на цьому пристрої. Синхронізую сам, щойно з'явиться зв'язок."
+  ],
+  notesAreSafePressTryNow: [
+    "Your notes are saved on this device. When the connection is back, press “Try now”.",
+    "Нотатки збережено на цьому пристрої. Коли з'явиться зв'язок, натисни «Спробувати зараз»."
+  ],
+  decisionsWaiting: [
+    "{count} {count|note waits|notes wait} for your decision",
+    "Чекає на твоє рішення: {count} {count|нотатка|нотатки|нотаток}"
+  ],
+  decisionsWaitingWhy: [
+    "{count|It was|They were} changed on two devices. Nothing is lost.",
+    "{count|Її|Їх|Їх} змінено на двох пристроях. Нічого не втрачено."
+  ],
+  filesNotSynced: [
+    "{failures} {failures|file was|files were} not synced",
+    "Не синхронізовано {failures} {failures|файл|файли|файлів}"
+  ],
+  notSyncedYetTitle: [
+    "Not everything is synced yet",
+    "Синхронізовано ще не все"
+  ],
+  lastGoodSync: [
+    "Last successful sync: {time}",
+    "Остання вдала синхронізація: {time}"
+  ],
+  tryNow: [
+    "Try now",
+    "Спробувати зараз"
+  ],
+  resolve: [
+    "Resolve",
+    "Вирішити"
+  ],
+  syncedExcept: [
+    "Synced, except {count} {count|file|files}",
+    "Синхронізовано, крім {count} {count|файлу|файлів|файлів}"
+  ],
+  finishedExcept: [
+    "{operation} — finished, except {count} {count|file|files}",
+    "{operation}: завершено, крім {count} {count|файлу|файлів|файлів}"
+  ],
+  doneOf: [
+    "{count} of {total} files done.",
+    "Готово {count} з {total} файлів."
+  ],
+  restIsTriedNextTime: [
+    "The plugin tries the rest again in the next sync.",
+    "Решту плагін спробує ще раз під час наступної синхронізації."
+  ],
+  firstShown: [
+    "The first {count} are shown.",
+    "Показано перші {count}."
+  ],
+  showMore: [
+    "Show more ({count} left)",
+    "Показати ще (лишилося {count})"
+  ],
+  nothingFound: [
+    "Nothing found.",
+    "Нічого не знайдено."
+  ],
+  signInNotFinished: [
+    "The sign-in is not finished.",
+    "Вхід не завершено."
+  ],
+  signInHasNoConnection: [
+    "There is no connection to Google. Check the internet.",
+    "Немає зв'язку з Google. Перевір інтернет."
+  ],
+  thisCodeNoLongerWorks: [
+    "This code no longer works.",
+    "Цей код більше не діє."
+  ],
+  getANewCode: [
+    "Get a new code",
+    "Отримати новий код"
+  ],
+  tryAgain: [
+    "Try again",
+    "Спробувати ще раз"
+  ],
+  deleteFilesQuestion: [
+    "Delete {count} {count|file|files}?",
+    "Видалити {count} {count|файл|файли|файлів}?"
+  ],
+  allDevices: [
+    "All devices",
+    "Усі пристрої"
+  ],
+  keepBothWhy: [
+    "Nothing is lost: a second note appears next to this one.",
+    "Нічого не втрачається: поруч з'явиться друга нотатка."
+  ],
+  theirsGoesToBackup: [
+    "The version from “{deviceName}” goes to a backup.",
+    "Версія з «{deviceName}» потрапить у резервну копію."
+  ],
+  theirsIsLost: [
+    "The version from “{deviceName}” is lost: backups are off.",
+    "Версія з «{deviceName}» зникне: резервні копії вимкнено."
+  ],
+  mineGoesToBackup: [
+    "The version from here goes to a backup.",
+    "Версія звідси потрапить у резервну копію."
+  ],
+  mineIsLost: [
+    "The version from here is lost: backups are off.",
+    "Версія звідси зникне: резервні копії вимкнено."
+  ],
+  onlyHere: [
+    "Only here",
+    "Лише тут"
+  ],
+  onlyThere: [
+    "Only in “{deviceName}”",
+    "Лише в «{deviceName}»"
+  ],
+  nothingExtraHere: [
+    "No extra lines",
+    "Зайвих рядків немає"
+  ],
+  moreLines: [
+    "and {count} more {count|line|lines}",
+    "і ще {count} {count|рядок|рядки|рядків}"
+  ],
+  keepMyVersionWhy: [
+    "The file comes back on your other devices too.",
+    "Файл повернеться й на інші пристрої."
+  ],
+  goesToTrashAndBackup: [
+    "The file goes to the trash and is backed up first.",
+    "Файл потрапить у кошик, а перед тим — у резервну копію."
+  ],
+  goesToTrash: [
+    "The file goes to the trash.",
+    "Файл потрапить у кошик."
+  ],
+  deletedTag: [
+    "deleted",
+    "видалено"
+  ],
+  changedTag: [
+    "changed",
+    "змінено"
+  ],
+  other: [
+    "Other",
+    "Інше"
+  ],
+  deleteBackupQuestion: [
+    "Delete the backup?",
+    "Видалити резервну копію?"
+  ],
+  deleteBackup: [
+    "Delete backup",
+    "Видалити копію"
+  ],
+  deleteBackupMessage: [
+    "“{name}”, {date}, {files}. Notes can no longer be restored from it. The notes themselves do not change.",
+    "«{name}», {date}, {files}. З неї більше не можна буде відновити нотатки. Самі нотатки не зміняться."
   ],
 } satisfies Record<string, readonly [english: string, ukrainian: string]>;
 

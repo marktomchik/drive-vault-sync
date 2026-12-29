@@ -1,9 +1,10 @@
-import { App, Notice, PluginSettingTab, Setting, setIcon } from "obsidian";
+import { App, Notice, PluginSettingTab, Setting, SliderComponent, setIcon } from "obsidian";
 import { canUseBrowserFlow, runGoogleNetworkDiagnostics } from "./auth";
 import { explainError } from "./errors";
 import type DriveVaultSyncPlugin from "./main";
-import { COUNT_LABELS, relativeTime, requestManualBackupName, showBackupRestoreModal } from "./modals";
+import { COUNT_LABELS, confirmDangerAction, destructive, labelledBy, relativeTime, requestManualBackupName, showBackupRestoreModal } from "./modals";
 import { progressPercent } from "./progress";
+import { overallState, statusIcon, waitingDecisions } from "./status";
 import { BackupMeta, DEFAULT_SETTINGS, ExternalImportMode } from "./types";
 import { t } from "./strings";
 
@@ -24,6 +25,7 @@ const FULL_ACCESS_STEPS = [
 
 export class DriveVaultSyncSettingTab extends PluginSettingTab {
   private statusCardEl?: HTMLElement;
+  private advancedOpen = false;
 
   constructor(app: App, private plugin: DriveVaultSyncPlugin) {
     super(app, plugin);
@@ -31,6 +33,7 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
 
   display(): void {
     const { containerEl } = this;
+    const { scrollTop } = containerEl;
     containerEl.empty();
     containerEl.addClass("dvs-settings");
     this.plugin.onConnectionChange = () => this.display();
@@ -53,6 +56,8 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
     }
     this.renderAdvancedSection(containerEl, connected);
     if (connected) this.renderDangerZone(containerEl);
+    nameFields(containerEl);
+    containerEl.scrollTop = scrollTop;
   }
 
   hide(): void {
@@ -74,11 +79,14 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
     const progress = this.plugin.syncEngine?.getProgress();
     const failures = this.plugin.getSyncFailures().length;
     const syncing = progress?.active === true;
-    const state = !connected ? "disconnected" : syncing ? "syncing" : status?.state === "error" ? "error" : "idle";
+    const firstSyncDone = this.plugin.isInitialSyncCompleted();
+    const state = overallState({ connected, syncing, firstSyncDone, status, failures });
+    const waiting = waitingDecisions(status);
+    const lastSyncedAt = status?.lastSummary?.finishedAt;
 
     card.className = `dvs-status-card is-${state}`;
     const icon = card.createDiv("dvs-status-icon");
-    setIcon(icon, state === "syncing" ? "refresh-cw" : state === "error" ? "alert-circle" : state === "disconnected" ? "cloud-off" : "cloud");
+    setIcon(icon, statusIcon(state));
     if (syncing) icon.addClass("dvs-spin");
 
     const body = card.createDiv("dvs-status-body");
@@ -90,17 +98,23 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
     } else if (syncing && progress) {
       title = `${progress.operation}… ${progressPercent(progress)}%`;
       subtitle = progress.stageDetail;
-    } else if (!this.plugin.isInitialSyncCompleted()) {
+    } else if (state === "first-sync") {
       title = t("connectedChooseHowToStart");
       subtitle = this.plugin.accountLabel ?? t("pickTheFirstSyncDirectionBelow");
+    } else if (state === "offline") {
+      title = t("noInternet");
+      subtitle = t(this.plugin.syncsByItself() ? "notesAreSafeSyncsByItself" : "notesAreSafePressTryNow");
     } else if (state === "error") {
       title = t("theLastSyncFailed2");
       subtitle = status?.lastError ?? t("openTheSyncLogForDetails");
+    } else if (state === "decisions") {
+      title = t("decisionsWaiting", { count: waiting });
+      subtitle = t("decisionsWaitingWhy", { count: waiting });
     } else {
-      title = failures > 0 ? t("syncedButFailed", { failures }) : t("everythingIsSynced");
+      title = state === "failed" ? t("filesNotSynced", { failures }) : t(state === "synced" ? "everythingIsSynced" : "notSyncedYetTitle");
       subtitle = [
         this.plugin.accountLabel,
-        status?.lastFinishedAt ? t("lastSync", { time: relativeTime(status.lastFinishedAt) }) : t("notSyncedYet")
+        status?.lastFinishedAt ? t("lastSync", { time: relativeTime(status.lastFinishedAt) }) : undefined
       ].filter(Boolean).join(" · ");
     }
     body.createDiv({ cls: "dvs-status-title", text: title });
@@ -108,7 +122,9 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
     if (syncing && progress) {
       const bar = body.createDiv("dvs-progress-bar dvs-progress-bar-small");
       bar.createDiv("dvs-progress-bar-fill").setCssProps({ "--dvs-progress": `${progressPercent(progress)}%` });
-    } else if (connected && status?.lastSummary && this.plugin.isInitialSyncCompleted()) {
+    } else if (state === "offline" || state === "error") {
+      if (lastSyncedAt) body.createDiv({ cls: "dvs-status-summary", text: t("lastGoodSync", { time: relativeTime(lastSyncedAt) }) });
+    } else if (connected && status?.lastSummary && firstSyncDone) {
       const summary = status.lastSummary;
       const parts = [
         summary.uploads ? COUNT_LABELS.uploaded(summary.uploads) : "",
@@ -121,15 +137,19 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
     }
 
     const actions = card.createDiv("dvs-status-actions");
-    if (connected && this.plugin.isInitialSyncCompleted()) {
-      const sync = actions.createEl("button", { text: syncing ? t("showProgress") : t("syncNow"), cls: "mod-cta" });
-      sync.addEventListener("click", () => {
-        if (syncing) this.plugin.openProgressModal();
-        else void this.plugin.syncNow(true);
-      });
-      if (!syncing) actions.createEl("button", { text: t("progress") }).addEventListener("click", () => this.plugin.openProgressModal());
-      if (failures > 0) actions.createEl("button", { text: t("failedFiles", { failures }), cls: "mod-warning" }).addEventListener("click", () => this.plugin.openSyncFailuresModal());
-      actions.createEl("button", { text: t("syncLog") }).addEventListener("click", () => this.plugin.openSyncLogModal());
+    if (connected && firstSyncDone) {
+      const action = (text: string, run: () => void, main = false) => actions.createEl("button", { text, cls: main ? "mod-cta" : "" }).addEventListener("click", run);
+      const sync = () => void this.plugin.syncNow(true);
+      if (state === "failed") {
+        action(t("failedFiles", { failures }), () => this.plugin.openSyncFailuresModal(), true);
+        action(t("syncNow"), sync);
+      } else {
+        if (syncing) action(t("showProgress"), () => this.plugin.openProgressModal(), true);
+        else action(t(state === "offline" ? "tryNow" : state === "decisions" ? "resolve" : "syncNow"), sync, true);
+        if (failures > 0) action(t("failedFiles", { failures }), () => this.plugin.openSyncFailuresModal());
+      }
+      if (!syncing && this.plugin.syncEngine?.getProgress().startedAt) action(t("progress"), () => this.plugin.openProgressModal());
+      action(t("syncLog"), () => this.plugin.openSyncLogModal());
     }
   }
 
@@ -281,17 +301,6 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
         this.plugin.configureTimers();
       }));
     new Setting(containerEl)
-      .setName(t("waitAfterAnEdit"))
-      .setDesc(t("secondsOfQuietBeforeAnAutomatic"))
-      .addSlider((slider) => slider
-        .setLimits(1, 60, 1)
-        .setValue(Math.max(1, settings.syncDebounceSeconds))
-        .setDynamicTooltip()
-        .onChange(async (value) => {
-          settings.syncDebounceSeconds = value;
-          await this.plugin.saveSettings();
-        }));
-    new Setting(containerEl)
       .setName(t("syncWhenObsidianStarts"))
       .addToggle((toggle) => toggle.setValue(settings.syncOnStartup).onChange(async (value) => {
         settings.syncOnStartup = value;
@@ -312,25 +321,6 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
         }
         dropdown.setValue(String(settings.cloudWatchIntervalSeconds)).onChange(async (value) => {
           settings.cloudWatchIntervalSeconds = Math.max(10, Number(value) || DEFAULT_SETTINGS.cloudWatchIntervalSeconds);
-          await this.plugin.saveSettings();
-          this.plugin.configureTimers();
-        });
-      });
-    new Setting(containerEl)
-      .setName(t("fullCheckAsASafetyNet"))
-      .setDesc(t("runsACompleteSyncPeriodicallyEven"))
-      .addToggle((toggle) => toggle.setValue(settings.fullSyncFallbackEnabled).onChange(async (value) => {
-        settings.fullSyncFallbackEnabled = value;
-        await this.plugin.saveSettings();
-        this.plugin.configureTimers();
-      }))
-      .addDropdown((dropdown) => {
-        for (const minutes of [15, 30, 60, 120, 240]) dropdown.addOption(String(minutes), minutes < 60 ? everyMinutes(minutes) : everyHours(minutes / 60));
-        if (!dropdown.selectEl.querySelector(`option[value="${settings.syncIntervalMinutes}"]`)) {
-          dropdown.addOption(String(settings.syncIntervalMinutes), everyMinutes(settings.syncIntervalMinutes));
-        }
-        dropdown.setValue(String(settings.syncIntervalMinutes)).onChange(async (value) => {
-          settings.syncIntervalMinutes = Math.max(1, Number(value) || DEFAULT_SETTINGS.syncIntervalMinutes);
           await this.plugin.saveSettings();
           this.plugin.configureTimers();
         });
@@ -364,47 +354,6 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
         await this.plugin.saveSettings();
         this.display();
       }));
-    if (settings.backupEnabled) {
-      new Setting(containerEl)
-        .setName(t("howOften"))
-        .setDesc(t("onlyWhenNeededBacksUpRisky"))
-        .addDropdown((dropdown) => dropdown
-          .addOption("safety-only", t("onlyWhenNeeded"))
-          .addOption("timed", t("regularly"))
-          .addOption("every-sync", t("everySync"))
-          .setValue(settings.backupMode)
-          .onChange(async (value) => {
-            settings.backupMode = value as typeof settings.backupMode;
-            await this.plugin.saveSettings();
-            this.display();
-          }));
-      if (settings.backupMode === "timed") {
-        new Setting(containerEl)
-          .setName(t("regularBackupInterval"))
-          .addDropdown((dropdown) => {
-            for (const minutes of [15, 30, 60, 180, 720, 1440]) dropdown.addOption(String(minutes), minutes < 60 ? everyMinutes(minutes) : everyHours(minutes / 60));
-            if (!dropdown.selectEl.querySelector(`option[value="${settings.backupIntervalMinutes}"]`)) {
-              dropdown.addOption(String(settings.backupIntervalMinutes), everyMinutes(settings.backupIntervalMinutes));
-            }
-            dropdown.setValue(String(settings.backupIntervalMinutes)).onChange(async (value) => {
-              settings.backupIntervalMinutes = Math.max(1, Number(value) || DEFAULT_SETTINGS.backupIntervalMinutes);
-              await this.plugin.saveSettings();
-            });
-          });
-      }
-      new Setting(containerEl)
-        .setName(t("automaticBackupsToKeep"))
-        .setDesc(t("olderAutomaticBackupsAreDeletedManual"))
-        .addSlider((slider) => slider
-          .setLimits(1, 50, 1)
-          .setValue(settings.maxBackups)
-          .setDynamicTooltip()
-          .onChange(async (value) => {
-            settings.maxBackups = value;
-            await this.plugin.saveSettings();
-          }));
-    }
-
     new Setting(containerEl)
       .setName(t("fullBackupNow"))
       .setDesc(t("uploadsACompleteNamedCopyOf"))
@@ -471,6 +420,8 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
             }
           }))
           .addExtraButton((button) => button.setIcon("trash-2").setTooltip(t("deleteThisBackup")).onClick(async () => {
+            const message = t("deleteBackupMessage", { name: backup.label || backup.deviceName, date: new Date(backup.createdAt).toLocaleString(), files });
+            if (!(await confirmDangerAction(this.app, t("deleteBackupQuestion"), message, t("deleteBackup")))) return;
             try {
               await remove(backup);
               container.empty();
@@ -505,12 +456,10 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
       .setName(t("googleAccount"))
       .setDesc(this.plugin.accountLabel ?? t("connected"))
       .addButton((button) => button.setButtonText(t("signInOnAnotherDevice")).onClick(() => this.plugin.showAuthExportModal()))
-      .addButton((button) => button.setButtonText(t("disconnect")).setWarning().onClick(async () => {
+      .addButton((button) => destructive(button).setButtonText(t("disconnect")).onClick(async () => {
         await this.plugin.disconnectGoogleDrive();
         this.display();
       }));
-    this.renderFullAccess(containerEl);
-    this.renderExternalImport(containerEl);
   }
 
   /** Full Drive access (browser sign-in), needed to see files that other apps add. */
@@ -614,11 +563,98 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
   // Advanced
   // -------------------------------------------------------------------------
 
+  private renderSyncDetails(containerEl: HTMLElement) {
+    const settings = this.plugin.settings;
+    new Setting(containerEl).setName(t("sync")).setHeading();
+    new Setting(containerEl)
+      .setName(t("waitAfterAnEdit"))
+      .setDesc(t("secondsOfQuietBeforeAnAutomatic"))
+      .addSlider((slider) => showValue(slider)
+        .setLimits(1, 60, 1)
+        .setValue(Math.max(1, settings.syncDebounceSeconds))
+        .onChange(async (value) => {
+          settings.syncDebounceSeconds = value;
+          await this.plugin.saveSettings();
+        }));
+    new Setting(containerEl)
+      .setName(t("fullCheckAsASafetyNet"))
+      .setDesc(t("runsACompleteSyncPeriodicallyEven"))
+      .addToggle((toggle) => toggle.setValue(settings.fullSyncFallbackEnabled).onChange(async (value) => {
+        settings.fullSyncFallbackEnabled = value;
+        await this.plugin.saveSettings();
+        this.plugin.configureTimers();
+      }))
+      .addDropdown((dropdown) => {
+        for (const minutes of [15, 30, 60, 120, 240]) dropdown.addOption(String(minutes), minutes < 60 ? everyMinutes(minutes) : everyHours(minutes / 60));
+        if (!dropdown.selectEl.querySelector(`option[value="${settings.syncIntervalMinutes}"]`)) {
+          dropdown.addOption(String(settings.syncIntervalMinutes), everyMinutes(settings.syncIntervalMinutes));
+        }
+        dropdown.setValue(String(settings.syncIntervalMinutes)).onChange(async (value) => {
+          settings.syncIntervalMinutes = Math.max(1, Number(value) || DEFAULT_SETTINGS.syncIntervalMinutes);
+          await this.plugin.saveSettings();
+          this.plugin.configureTimers();
+        });
+      });
+  }
+
+  private renderBackupDetails(containerEl: HTMLElement) {
+    const settings = this.plugin.settings;
+    if (!settings.backupEnabled) return;
+    new Setting(containerEl).setName(t("backups")).setHeading();
+    new Setting(containerEl)
+      .setName(t("howOften"))
+      .setDesc(t("onlyWhenNeededBacksUpRisky"))
+      .addDropdown((dropdown) => dropdown
+        .addOption("safety-only", t("onlyWhenNeeded"))
+        .addOption("timed", t("regularly"))
+        .addOption("every-sync", t("everySync"))
+        .setValue(settings.backupMode)
+        .onChange(async (value) => {
+          settings.backupMode = value as typeof settings.backupMode;
+          await this.plugin.saveSettings();
+          this.display();
+        }));
+    if (settings.backupMode === "timed") {
+      new Setting(containerEl)
+        .setName(t("regularBackupInterval"))
+        .addDropdown((dropdown) => {
+          for (const minutes of [15, 30, 60, 180, 720, 1440]) dropdown.addOption(String(minutes), minutes < 60 ? everyMinutes(minutes) : everyHours(minutes / 60));
+          if (!dropdown.selectEl.querySelector(`option[value="${settings.backupIntervalMinutes}"]`)) {
+            dropdown.addOption(String(settings.backupIntervalMinutes), everyMinutes(settings.backupIntervalMinutes));
+          }
+          dropdown.setValue(String(settings.backupIntervalMinutes)).onChange(async (value) => {
+            settings.backupIntervalMinutes = Math.max(1, Number(value) || DEFAULT_SETTINGS.backupIntervalMinutes);
+            await this.plugin.saveSettings();
+          });
+        });
+    }
+    new Setting(containerEl)
+      .setName(t("automaticBackupsToKeep"))
+      .setDesc(t("olderAutomaticBackupsAreDeletedManual"))
+      .addSlider((slider) => showValue(slider)
+        .setLimits(1, 50, 1)
+        .setValue(settings.maxBackups)
+        .onChange(async (value) => {
+          settings.maxBackups = value;
+          await this.plugin.saveSettings();
+        }));
+  }
+
   private renderAdvancedSection(containerEl: HTMLElement, connected: boolean) {
     const settings = this.plugin.settings;
     const details = containerEl.createEl("details", { cls: "dvs-section-details" });
     details.createEl("summary", { text: t("advanced") });
+    // Changing a setting redraws the page; the section the user works in must not close.
+    details.open = this.advancedOpen;
+    details.addEventListener("toggle", () => { this.advancedOpen = details.open; });
 
+    if (connected) {
+      this.renderSyncDetails(details);
+      this.renderBackupDetails(details);
+      this.renderFullAccess(details);
+      this.renderExternalImport(details);
+      new Setting(details).setName(t("other")).setHeading();
+    }
     const clientId = this.plugin.getStoredAuth()?.client_id ?? settings.clientId;
     if (connected && clientId) {
       new Setting(details)
@@ -646,10 +682,9 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
     new Setting(details)
       .setName(t("deletionSafetyLimit"))
       .setDesc(t("ifASyncWouldDeleteMore"))
-      .addSlider((slider) => slider
+      .addSlider((slider) => showValue(slider)
         .setLimits(0, 100, 5)
         .setValue(settings.maxDeletionPercent)
-        .setDynamicTooltip()
         .onChange(async (value) => {
           settings.maxDeletionPercent = value;
           await this.plugin.saveSettings();
@@ -657,10 +692,9 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
     new Setting(details)
       .setName(t("parallelTransfers"))
       .setDesc(t("moreIsFasterOnGoodConnections"))
-      .addSlider((slider) => slider
+      .addSlider((slider) => showValue(slider)
         .setLimits(1, 8, 1)
         .setValue(settings.requestConcurrency)
-        .setDynamicTooltip()
         .onChange(async (value) => {
           settings.requestConcurrency = value;
           this.plugin.queue.setConcurrency(value);
@@ -724,7 +758,7 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
     new Setting(details)
       .setName(t("replaceTheCloudCopyWithThis2"))
       .setDesc(t("uploadsThisVaultAsTheOnly"))
-      .addButton((button) => button.setButtonText(t("replaceCloud")).setWarning().onClick(async () => {
+      .addButton((button) => destructive(button).setButtonText(t("replaceCloud")).onClick(async () => {
         try {
           await this.plugin.confirmAndResetCloudFromLocal();
           this.display();
@@ -735,7 +769,7 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
     new Setting(details)
       .setName(t("replaceThisVaultWithTheCloud2"))
       .setDesc(t("downloadsEverythingFromGoogleDriveAnd"))
-      .addButton((button) => button.setButtonText(t("replaceThisVault")).setWarning().onClick(async () => {
+      .addButton((button) => destructive(button).setButtonText(t("replaceThisVault")).onClick(async () => {
         try {
           await this.plugin.confirmAndResetLocalFromCloud();
           this.display();
@@ -748,6 +782,20 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
       .setDesc(t("keepsAllFilesTheNextSync"))
       .addButton((button) => button.setButtonText(t("reset")).onClick(() => void this.plugin.resetLocalSyncIndex()));
   }
+}
+
+/** Newer Obsidian versions always show the value of a slider; older ones only when asked. */
+function showValue(slider: SliderComponent): SliderComponent {
+  (slider as unknown as { setDynamicTooltip?: () => void }).setDynamicTooltip?.();
+  return slider;
+}
+
+/** Obsidian draws the name of a setting next to its field, but does not connect them for screen readers. */
+function nameFields(containerEl: HTMLElement) {
+  containerEl.querySelectorAll<HTMLElement>(".setting-item").forEach((item) => {
+    const name = item.querySelector<HTMLElement>(".setting-item-name");
+    if (name) item.querySelectorAll<HTMLElement>("input, select, textarea").forEach((field) => labelledBy(field, name));
+  });
 }
 
 function everySeconds(count: number): string {

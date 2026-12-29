@@ -3,7 +3,7 @@ import { GoogleAuth, canUseBrowserFlow, hasFullDriveScope } from "./auth";
 import { decodeTransferPayload } from "./authTransfer";
 import { GoogleDriveClient } from "./drive";
 import { explainError } from "./errors";
-import { GoogleApiError } from "./googleRequest";
+import { GoogleApiError, isNetworkError } from "./googleRequest";
 import {
   EXTERNAL_IMPORT_LIMIT,
   ExternalPathResolver,
@@ -35,6 +35,7 @@ import {
 import { redactReport } from "./logPrivacy";
 import { OfflineSyncQueue } from "./offlineQueue";
 import { STAGE_LABELS, progressPercent } from "./progress";
+import { overallState, statusIcon, waitingDecisions } from "./status";
 import { GoogleDriveProvider } from "./provider";
 import { RequestQueue } from "./queue";
 import { LocalVaultScanner } from "./scanner";
@@ -501,19 +502,22 @@ export default class DriveVaultSyncPlugin extends Plugin {
   // Google account
   // -------------------------------------------------------------------------
 
-  async connectGoogleDrive(fullAccess = this.settings.fullDriveAccess) {
+  async connectGoogleDrive(fullAccess = this.settings.fullDriveAccess, onStarted?: () => void) {
+    const retry = (started: () => void) => this.connectGoogleDrive(fullAccess, started);
     if (this.canConnectInBrowser()) {
       const session = await this.auth.startBrowserFlow(fullAccess);
+      onStarted?.();
       window.open(session.authUrl, "_blank");
-      new BrowserFlowModal(this.app, session).open();
+      new BrowserFlowModal(this.app, session, retry).open();
       await session.done;
       this.settings.fullDriveAccess = this.hasFullDriveAccess();
       await this.saveSettings();
     } else {
       const session = await this.auth.startDeviceFlow();
+      onStarted?.();
       const verificationUrl = session.device.verification_url_complete ?? session.device.verification_uri_complete;
       if (verificationUrl) window.open(verificationUrl, "_blank");
-      new DeviceFlowModal(this.app, session, () => undefined).open();
+      new DeviceFlowModal(this.app, session, retry).open();
       await session.done;
     }
     await this.appendSyncLog("google-connected", { fullDriveAccess: this.hasFullDriveAccess() });
@@ -821,6 +825,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
       return;
     }
     const startedAt = Date.now();
+    const wasOffline = this.pluginData.syncStatus?.offline === true;
     this.syncRunning = true;
     if (this.debounceTimer !== undefined) {
       window.clearTimeout(this.debounceTimer);
@@ -832,7 +837,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
       startupSyncRunning: this.startupSyncRunning,
       normalUploadUnlocked: this.normalUploadUnlocked
     });
-    await this.setSyncStatus({ ...this.pluginData.syncStatus, state: "syncing", lastStartedAt: startedAt, lastError: undefined });
+    await this.setSyncStatus({ ...this.pluginData.syncStatus, state: "syncing", lastStartedAt: startedAt, lastError: undefined, offline: undefined });
     try {
       this.log("Starting sync", { dirtyCount: this.dirtyPaths.size });
       this.dirtyPaths.clear();
@@ -842,7 +847,9 @@ export default class DriveVaultSyncPlugin extends Plugin {
       await this.appendSyncLog("sync-finished", summary);
       if (summary?.deferred) this.scheduleDeferredRetry(summary.deferred);
     } catch (error) {
-      new Notice(t("googleDriveSyncFailed", { error: explainError(error) }));
+      // Without a connection every edit would bring the same message: once is enough, the status bar keeps showing it.
+      if (!isNetworkError(error)) new Notice(t("googleDriveSyncFailed", { error: explainError(error) }));
+      else if (manual || !wasOffline) new Notice(explainError(error));
       this.log("Sync failed", error instanceof Error ? error.message : String(error));
       await this.appendSyncLog("sync-error", this.errorDetails(error));
       await this.recordSyncError(error);
@@ -1016,7 +1023,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
 
   private async resetCloudFromLocal(firstSync = false) {
     this.requireConnected();
-    await this.setSyncStatus({ ...this.pluginData.syncStatus, state: "syncing", lastStartedAt: Date.now(), lastError: undefined });
+    await this.setSyncStatus({ ...this.pluginData.syncStatus, state: "syncing", lastStartedAt: Date.now(), lastError: undefined, offline: undefined });
     this.openProgressModal();
     try {
       const summary = await this.syncEngine.resetCloudFromLocal({ firstSync });
@@ -1034,7 +1041,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
 
   private async resetLocalFromCloud(keepLocalPaths: string[], trashLocalPaths?: string[]) {
     this.requireConnected();
-    await this.setSyncStatus({ ...this.pluginData.syncStatus, state: "syncing", lastStartedAt: Date.now(), lastError: undefined });
+    await this.setSyncStatus({ ...this.pluginData.syncStatus, state: "syncing", lastStartedAt: Date.now(), lastError: undefined, offline: undefined });
     this.openProgressModal();
     try {
       const summary = await this.syncEngine.resetLocalFromCloud(keepLocalPaths, trashLocalPaths);
@@ -1133,6 +1140,11 @@ export default class DriveVaultSyncPlugin extends Plugin {
       const marker = await this.drive.getManifestMarker(this.settings.remoteFolderName);
       if (!marker) {
         await this.appendSyncLog("cloud-watch-no-manifest");
+        return;
+      }
+      if (this.pluginData.syncStatus?.offline) {
+        await this.appendSyncLog("cloud-watch-connection-is-back");
+        await this.syncNow();
         return;
       }
       if (marker === this.pluginData.lastRemoteManifestVersion) {
@@ -1257,12 +1269,20 @@ export default class DriveVaultSyncPlugin extends Plugin {
 
   /** Phones freeze Obsidian in the background, so timers alone miss the moments around an app switch. */
   private registerMobileLifecycle() {
+    this.registerDomEvent(window, "online", () => {
+      if (this.pluginData.syncStatus?.offline && this.syncsByItself()) void this.syncNow();
+      else if (Platform.isMobile) this.handleAppResumed();
+    });
     if (!Platform.isMobile) return;
     this.registerDomEvent(activeDocument, "visibilitychange", () => {
       if (activeDocument.visibilityState === "hidden") this.handleAppHidden();
       else this.handleAppResumed();
     });
-    this.registerDomEvent(window, "online", () => this.handleAppResumed());
+  }
+
+  /** Whether a sync that failed without a connection is repeated without the user. */
+  syncsByItself(): boolean {
+    return this.settings.autoSyncEnabled || this.settings.cloudWatchEnabled || this.settings.fullSyncFallbackEnabled;
   }
 
   /** Sends edits waiting for the debounce right away: the system may freeze the app before the timer fires. */
@@ -1516,34 +1536,33 @@ export default class DriveVaultSyncPlugin extends Plugin {
     const progress = this.syncEngine?.getProgress();
     const syncing = progress?.active === true;
     const status = this.pluginData.syncStatus;
-    const state = !connected ? "disconnected" : syncing ? "syncing" : status?.state === "error" ? "error" : "idle";
     const failures = this.getSyncFailures().length;
-    const allSynced = state === "idle" && !!status?.lastFinishedAt && failures === 0 && (status.lastSummary?.errors ?? 0) === 0;
+    const state = overallState({ connected, syncing, firstSyncDone: this.isInitialSyncCompleted(), status, failures });
 
-    let icon = "cloud";
+    const icon = statusIcon(state);
     let text = "";
     let label = t("googleDriveClickToSync");
     if (state === "disconnected") {
-      icon = "cloud-off";
       label = t("googleDriveNotConnectedOpenThe");
     } else if (state === "syncing" && progress) {
-      icon = "refresh-cw";
       if (progress.stage === "scanning" && progress.stageTotal > 0) text = `${progressPercent(progress)}%`;
       else if (progress.total > 0) text = `${progress.completed}/${progress.total}`;
       label = t("clickForDetails", { operation: progress.operation, value: progress.stageDetail || STAGE_LABELS[progress.stage] });
+    } else if (state === "offline") {
+      label = t("googleDriveNoConnection");
     } else if (state === "error") {
-      icon = "alert-circle";
       text = t("syncError");
       label = t("googleDriveClickToRetry", { value: status?.lastError ?? t("theLastSyncFailed") });
-    } else if (!this.isInitialSyncCompleted()) {
-      icon = "cloud-cog";
+    } else if (state === "first-sync") {
       label = t("googleDriveChooseHowThisDevice");
-    } else if (failures > 0) {
-      icon = "alert-triangle";
+    } else if (state === "decisions") {
+      const count = waitingDecisions(status);
+      text = `${count}`;
+      label = t("googleDriveDecisionsWaiting", { count });
+    } else if (state === "failed") {
       text = `${failures}`;
       label = t("googleDriveCouldNotBeSynced", { failures });
-    } else if (allSynced) {
-      icon = "check-circle";
+    } else if (state === "synced") {
       label = t("googleDriveEverythingSyncedClickTo", { time: status?.lastFinishedAt ? ` (${new Date(status.lastFinishedAt).toLocaleTimeString()})` : "" });
     }
 
@@ -1580,6 +1599,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
       lastStartedAt: this.pluginData.syncStatus?.lastStartedAt,
       lastFinishedAt: Date.now(),
       lastError: explainError(error),
+      ...(isNetworkError(error) ? { offline: true } : {}),
       lastSummary: this.pluginData.syncStatus?.lastSummary
     });
   }

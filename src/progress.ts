@@ -8,7 +8,7 @@ import {
   SyncStage
 } from "./types";
 
-/** How many recent rows are kept for the progress window. Older rows are dropped. */
+/** How many recent rows are kept for the progress window. Older rows are dropped, except failed and running ones. */
 const MAX_ITEMS = 300;
 /** Scanning reports progress for every file; throttle listener calls while it runs. */
 const SCAN_EMIT_THROTTLE_MS = 120;
@@ -127,8 +127,7 @@ export class SyncProgressTracker {
   start(path: string, kind: SyncActivityKind, detail?: string): void {
     const item: SyncProgressItem = { path, kind, status: "active", startedAt: Date.now(), detail };
     if (this.state.transferStartedAt === undefined) this.state.transferStartedAt = item.startedAt;
-    this.state.items.unshift(item);
-    if (this.state.items.length > MAX_ITEMS) this.state.items.length = MAX_ITEMS;
+    this.addRow(item);
     const inFlight = this.state.items.filter((entry) => entry.status === "active").length;
     if (this.state.completed + inFlight > this.state.total) this.state.total = this.state.completed + inFlight;
     this.state.stageDetail = `${activeVerb(kind)} ${path}`;
@@ -179,8 +178,7 @@ export class SyncProgressTracker {
 
   /** Records a non-file event (e.g. a cancelled conflict) without touching the file counter. */
   note(path: string, kind: SyncActivityKind, status: SyncProgressItemStatus, detail?: string): void {
-    this.state.items.unshift({ path, kind, status, startedAt: Date.now(), finishedAt: Date.now(), detail });
-    if (this.state.items.length > MAX_ITEMS) this.state.items.length = MAX_ITEMS;
+    this.addRow({ path, kind, status, startedAt: Date.now(), finishedAt: Date.now(), detail });
     if (status === "error") this.state.counts.error += 1;
     else if (status === "done") this.state.counts[kind] += 1;
     this.emit();
@@ -195,9 +193,21 @@ export class SyncProgressTracker {
       if (item.status === "active") {
         item.status = error ? "error" : "skipped";
         item.finishedAt = Date.now();
+        if (error) this.state.counts.error += 1;
       }
     }
     this.emit();
+  }
+
+  private addRow(item: SyncProgressItem): void {
+    const { items } = this.state;
+    items.unshift(item);
+    if (items.length <= MAX_ITEMS) return;
+    for (let index = items.length - 1; index > 0; index -= 1) {
+      if (items[index].status === "error" || items[index].status === "active") continue;
+      items.splice(index, 1);
+      return;
+    }
   }
 
   getState(): SyncProgressState {

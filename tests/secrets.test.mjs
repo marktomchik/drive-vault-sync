@@ -35,6 +35,7 @@ const { default: Plugin } = await loadSource({ main: ["default"] }, `
   export class AuthExportModal {} export class BrowserFlowModal {} export class DeviceFlowModal {} export class ExternalPreviewModal {}
   export class SyncFailuresModal {} export class SyncLogModal {} export class SyncProgressModal {} export class LargeDeletionModal {}
   export const COUNT_LABELS = {}, relativeTime = () => "", confirmFirstSync = asked("confirmFirstSync");
+  export const destructive = (button) => button, labelledBy = () => {};
   export const isDecisionModalOpen = () => false;
   export const chooseInitialSyncDirection = asked("x"), chooseLocalFilesToKeep = asked("x"), chooseRemoteCleanupCandidates = asked("x");
   export const confirmResetIndex = asked("x"), requestManualBackupName = asked("x"), showConflictNotice = asked("x");

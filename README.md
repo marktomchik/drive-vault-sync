@@ -67,13 +67,13 @@ The plugin now syncs a few seconds after you stop typing, when Obsidian starts, 
 
 ## Sync order
 
-Files changed in the last 14 days are synced first, newest first, so today's notes arrive before the rest of the vault. Everything else follows in the usual order. Change the number of days, or turn this off with 0, under *Settings → Sync recent files first, days*.
+Files changed in the last 14 days are synced first, newest first, so today's notes arrive before the rest of the vault. Everything else follows in the usual order. Change the number of days, or turn this off with 0, under *Settings → Advanced → Sync recent files first, days*.
 
 ## Files added by other apps
 
 Notes that another app (for example an AI assistant or the Google Drive website) puts into the vault folder in Google Drive can be downloaded into the vault. This needs access to the whole Google Drive (browser sign-in with a "Desktop app" key); phones signed in with limited access receive these notes after a computer has imported them.
 
-- **Off by default.** Turn it on with *Settings → Import files added by other apps*.
+- **Off by default.** Turn it on with *Settings → Advanced → Import files added by other apps*.
 - A quick check looks at files changed since the last check; **the whole vault folder is listed on every manual sync and every 6 hours**, so nothing is missed.
 - The file is copied into a file the plugin owns. With *Tidy up imported originals* (off by default) the original then goes to the Drive trash, so no duplicates with the same name pile up.
 - If the vault's own copy of a note was trashed in Google Drive, a new copy is created instead of writing into the trash.
