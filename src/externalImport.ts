@@ -123,10 +123,12 @@ export async function findChangedExternalFiles(
   since: number,
   knownIds: Set<string>,
   isIgnored: (path: string) => boolean,
-  skip: (file: ExternalFile) => boolean
+  skip: (file: ExternalFile) => boolean,
+  driveTimes?: Map<string, number>
 ): Promise<ExternalCandidate[]> {
   const candidates: ExternalCandidate[] = [];
   for (const file of await drive.listFilesChangedSince(new Date(since).toISOString())) {
+    if (knownIds.has(file.id)) driveTimes?.set(file.id, parseTime(file.modifiedTime));
     if (knownIds.has(file.id) || isGoogleAppsFile(file) || skip(file)) continue;
     const path = await resolver.resolve(file);
     if (!path || isIgnored(path) || isDotPath(path)) continue;
@@ -142,10 +144,12 @@ export async function findAllExternalFiles(
   knownIds: Set<string>,
   seenIds: Set<string>,
   isIgnored: (path: string) => boolean,
-  skip: (file: ExternalFile) => boolean
+  skip: (file: ExternalFile) => boolean,
+  driveTimes?: Map<string, number>
 ): Promise<ExternalCandidate[]> {
   const candidates: ExternalCandidate[] = [];
   for (const file of await drive.listVaultFiles(filesFolderId)) {
+    if (knownIds.has(file.id)) driveTimes?.set(file.id, parseTime(file.modifiedTime));
     if (knownIds.has(file.id) || seenIds.has(file.id) || isGoogleAppsFile(file) || skip(file)) continue;
     if (isDotPath(file.path) || isIgnored(file.path)) continue;
     candidates.push({ file, path: file.path });
@@ -153,12 +157,17 @@ export async function findAllExternalFiles(
   return candidates;
 }
 
-/** Decides what would be imported from metadata only; nothing is downloaded. */
+/**
+ * Decides what would be imported from metadata only; nothing is downloaded.
+ * @param driveTimes When Google Drive last changed the vault copies, by file id. Preferred over the times in the index,
+ *   because those come from the clock of the device that uploaded the copy.
+ */
 export function planExternalImport(
   manifest: Pick<RemoteManifest, "files">,
   candidates: ExternalCandidate[],
   adopted: ExternalAdopted,
-  maxBytes: number
+  maxBytes: number,
+  driveTimes?: Map<string, number>
 ): ExternalPlan {
   const byPath = new Map<string, ExternalPlanItem>();
   const skipped: ExternalSkipped[] = [];
@@ -176,7 +185,7 @@ export function planExternalImport(
         skipped.push({ path, reason: "older-than-deletion" });
         continue;
       }
-    } else if (known && modifiedTime <= (known.updatedAt || 0)) {
+    } else if (known && modifiedTime <= (driveTimes?.get(known.driveFileId) || known.updatedAt || 0)) {
       // The vault copy changed after this Drive file: never overwrite newer vault content.
       skipped.push({ path, reason: "older-than-vault-copy" });
       continue;
@@ -230,8 +239,7 @@ export async function importExternalFiles(
       continue;
     }
     const isText = isLikelyText(path);
-    const content = isText ? new TextDecoder().decode(data) : data;
-    const hash = await sha256Hex(content);
+    const hash = await sha256Hex(data);
     if (live?.hash === hash) {
       result.adopted[file.id] = adoptedEntry;
       result.trash.push(file.id);
@@ -259,7 +267,7 @@ export async function importExternalFiles(
       path,
       driveFileId: uploaded.id,
       hash,
-      size: byteSize(content),
+      size: data.byteLength,
       mtime: parseTime(file.modifiedTime) || now,
       revision: uploaded.headRevisionId,
       deleted: false,
@@ -299,7 +307,8 @@ export function pickOlderCopies(
     if (list.length < 2) continue;
     const known = manifest.files[path];
     if (!known || known.deleted || !known.driveFileId || !list.some((file) => file.id === known.driveFileId)) continue;
-    const keepAt = Math.max(known.updatedAt || 0, known.mtime || 0);
+    // Both times come from Google Drive; the index times depend on the clock of the device that wrote them.
+    const keepAt = parseTime(list.find((file) => file.id === known.driveFileId)?.modifiedTime);
     if (!keepAt) continue;
     for (const file of list) {
       if (file.id === known.driveFileId || skipIds.has(file.id)) continue;

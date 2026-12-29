@@ -42,6 +42,7 @@ export function updateRecordFromSync(
     lastKnownRemoteHash: deleted ? null : remote?.hash ?? local?.hash ?? records[path]?.lastKnownRemoteHash ?? null,
     lastKnownLocalHash: deleted ? null : local?.hash ?? remote?.hash ?? records[path]?.lastKnownLocalHash ?? null,
     lastSyncTime: Date.now(),
+    remoteUpdatedAt: deleted ? records[path]?.remoteUpdatedAt : remote?.updatedAt,
     lastRemoteModified: remote?.mtime ?? remote?.updatedAt ?? records[path]?.lastRemoteModified ?? null,
     lastLocalModified: local?.mtime ?? records[path]?.lastLocalModified ?? null,
     lastLocalSize: deleted ? null : local?.size ?? records[path]?.lastLocalSize ?? null,

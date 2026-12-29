@@ -1,8 +1,10 @@
+import { RequestUrlParam, RequestUrlResponse } from "obsidian";
 import { GoogleAuth } from "./auth";
-import { requestGoogleUrl } from "./googleRequest";
-import { BackupData, BackupFileSource, BackupMeta, RemoteManifest, RemoteSnapshotMeta, RemoteState } from "./types";
+import { googleApiError, googleErrorKind, GoogleRequestLimits, requestGoogleUrl } from "./googleRequest";
+import { copyManifest, mergeManifests, parseManifest } from "./manifest";
+import { BackupData, BackupFileSource, BackupMeta, ManifestSaveResult, RemoteManifest, RemoteSnapshotMeta, RemoteState } from "./types";
 import { RequestQueue } from "./queue";
-import { encodeQuery } from "./utils";
+import { byteSize, encodeQuery } from "./utils";
 
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
 const UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
@@ -12,6 +14,8 @@ const SNAPSHOTS_FOLDER_NAME = ".obsidian-sync-snapshots";
 const BACKUPS_FOLDER_NAME = ".obsidian-sync-backups";
 const MANUAL_BACKUPS_FOLDER_NAME = ".obsidian-sync-manual-backups";
 const MAX_SNAPSHOTS = 10;
+const MAX_SAVE_ATTEMPTS = 6;
+const CONTENT_FIELDS = "id,name,mimeType,trashed,modifiedTime,size,headRevisionId,sha256Checksum";
 
 export type DriveFile = {
   id: string;
@@ -22,6 +26,8 @@ export type DriveFile = {
   modifiedTime?: string;
   size?: string;
   headRevisionId?: string;
+  sha256Checksum?: string;
+  trashed?: boolean;
   version?: string;
 };
 
@@ -40,7 +46,27 @@ export type DriveVaultFile = {
   headRevisionId?: string;
 };
 
+export type UploadChecks = {
+  /** SHA-256 of the content; the upload fails when Google received something else. */
+  hash?: string;
+  /** True when a file found under the same name already belongs to another path. */
+  isUsed?: (fileId: string) => boolean;
+};
+
+/** Collects safety copies one by one: each is on Drive before the original is touched. */
+export type BackupWriter = {
+  add: (path: string, source: BackupFileSource) => Promise<void>;
+  has: (path: string) => boolean;
+  /** Lists the backup in the index (saved with it); undefined when nothing was added. */
+  finish: (deletedPaths: string[]) => Promise<BackupMeta | undefined>;
+};
+
 export class GoogleDriveClient {
+  /**
+   * Also accept a sync folder that belongs to someone else. Only for vaults that already sync: a new vault must
+   * never attach itself to a folder that somebody merely shared with this account.
+   */
+  allowSharedRoot: () => boolean = () => false;
   private rootFolderCache?: { name: string; id: string };
   private filesFolderCache?: { rootId: string; id: string };
 
@@ -55,17 +81,19 @@ export class GoogleDriveClient {
     const filesFolderId = await this.ensureFolder("files", rootFolderId);
     const manifestFile = await this.findChild(rootFolderId, MANIFEST_NAME);
     if (!manifestFile) {
-      return {
-        rootFolderId,
-        filesFolderId,
-        manifest: { version: 1, vaultId, updatedAt: Date.now(), files: {} }
-      };
+      const manifest: RemoteManifest = { version: 1, vaultId, updatedAt: Date.now(), files: {} };
+      return { rootFolderId, filesFolderId, manifest, loaded: copyManifest(manifest) };
     }
-    const manifest = await this.downloadJson<RemoteManifest>(manifestFile.id);
-    if (manifest.version !== 1 || !manifest.files) {
-      throw new Error("Remote sync manifest is not compatible.");
-    }
-    return { rootFolderId, filesFolderId, manifestFileId: manifestFile.id, manifest };
+    const manifest = await this.downloadManifest(manifestFile.id);
+    return {
+      rootFolderId,
+      filesFolderId,
+      manifestFileId: manifestFile.id,
+      manifest,
+      loaded: copyManifest(manifest),
+      // Read before the content: if the index changes in between, saving notices it and merges once more.
+      manifestRevision: manifestFile.headRevisionId
+    };
   }
 
   /**
@@ -149,31 +177,102 @@ export class GoogleDriveClient {
   }
 
   /** Always creates a new Drive file, even if one with the same name is already in the folder. */
-  async createVaultFile(path: string, content: string | ArrayBuffer, mimeType: string, filesFolderId: string): Promise<DriveFile> {
+  async createVaultFile(path: string, content: string | ArrayBuffer, mimeType: string, filesFolderId: string, hash?: string): Promise<DriveFile> {
     const folderId = await this.ensureFolderPath(path.split("/").slice(0, -1), filesFolderId);
-    return this.createFile(path.split("/").pop() || path, folderId, content, mimeType);
+    return this.createFile(path.split("/").pop() || path, folderId, content, mimeType, hash);
   }
 
   async loadRemoteManifest(folderName: string): Promise<RemoteManifest | undefined> {
     const rootFolderId = await this.ensureFolder(folderName);
     const manifestFile = await this.findChild(rootFolderId, MANIFEST_NAME);
     if (!manifestFile) return undefined;
-    const manifest = await this.downloadJson<RemoteManifest>(manifestFile.id);
-    if (manifest.version !== 1 || !manifest.files) {
-      throw new Error("Remote sync manifest is not compatible.");
-    }
-    return manifest;
+    return this.downloadManifest(manifestFile.id);
   }
 
-  async saveManifest(state: RemoteState): Promise<void> {
-    state.manifest.updatedAt = Date.now();
-    const body = JSON.stringify(state.manifest, null, 2);
-    if (state.manifestFileId) {
-      await this.updateContent(state.manifestFileId, body, "application/json");
-      return;
+  private async downloadManifest(fileId: string, revisionId?: string): Promise<RemoteManifest> {
+    return parseManifest(revisionId ? await this.downloadRevision(fileId, revisionId) : await this.downloadFile(fileId));
+  }
+
+  /**
+   * Saves the index without losing what other devices saved since it was read. Drive cannot refuse an outdated
+   * write, so the index is checked right before saving and once more afterwards; anything overwritten is merged back.
+   */
+  async saveManifest(state: RemoteState): Promise<ManifestSaveResult> {
+    const contested = new Set<string>();
+    let changedByOthers = false;
+    let loaded = state.loaded ?? { ...state.manifest, files: {} };
+    const mergeInto = (theirs: RemoteManifest) => {
+      const merged = mergeManifests(loaded, state.manifest, theirs);
+      for (const path of merged.contested) contested.add(path);
+      state.manifest = merged.manifest;
+      loaded = copyManifest(theirs);
+      changedByOthers = true;
+    };
+    for (let attempt = 0; ; attempt += 1) {
+      if (attempt === MAX_SAVE_ATTEMPTS) throw new Error("Other devices keep saving the cloud index at the same time. The next sync will try again.");
+      state.manifest.updatedAt = Date.now();
+      if (!state.manifestFileId) {
+        const created = await this.createFile(MANIFEST_NAME, state.rootFolderId, manifestJson(state.manifest), "application/json");
+        const winner = await this.findChild(state.rootFolderId, MANIFEST_NAME, undefined, `files(${CONTENT_FIELDS})`, "createdTime");
+        if (!winner || winner.id === created.id) {
+          state.manifestFileId = created.id;
+          state.manifestRevision = created.headRevisionId;
+          break;
+        }
+        // Another device created the index at the same moment: everyone keeps the older one.
+        await this.trashFile(created.id);
+        state.manifestFileId = winner.id;
+        state.manifestRevision = undefined;
+        continue;
+      }
+      const fileId = state.manifestFileId;
+      const head = await this.getFileInfo(fileId);
+      if (!head || head.trashed) throw new Error("The cloud index disappeared from Google Drive during the sync. Nothing was saved; check the Google Drive trash.");
+      if (head.headRevisionId !== state.manifestRevision) {
+        mergeInto(await this.downloadManifest(fileId, head.headRevisionId));
+        state.manifestRevision = head.headRevisionId;
+      }
+      const saved = await this.updateContent(fileId, manifestJson(state.manifest), "application/json");
+      const overwritten = await this.revisionBefore(fileId, saved.headRevisionId);
+      const expected = state.manifestRevision;
+      state.manifestRevision = saved.headRevisionId;
+      if (overwritten === undefined || overwritten === expected) break;
+      mergeInto(await this.downloadManifest(fileId, overwritten));
     }
-    const created = await this.createFile(MANIFEST_NAME, state.rootFolderId, body, "application/json");
-    state.manifestFileId = created.id;
+    state.loaded = copyManifest(state.manifest);
+    for (const fileId of state.trashAfterSave ?? []) {
+      // Leftovers only cost space; the index is already saved.
+      await this.trashFile(fileId).catch(() => undefined);
+    }
+    state.trashAfterSave = undefined;
+    return { contested: [...contested], changedByOthers };
+  }
+
+  /** The revision that was current right before `revisionId`; undefined when Drive no longer knows it. */
+  private async revisionBefore(fileId: string, revisionId: string | undefined): Promise<string | undefined> {
+    if (!revisionId) return undefined;
+    const ids: string[] = [];
+    let pageToken: string | undefined;
+    do {
+      const query = encodeQuery({ fields: "nextPageToken,revisions(id)", pageSize: 1000, pageToken });
+      const page = await this.requestJson<{ revisions?: { id: string }[]; nextPageToken?: string }>(
+        `${DRIVE_API}/files/${encodeURIComponent(fileId)}/revisions?${query}`, "GET"
+      );
+      ids.push(...(page.revisions ?? []).map((revision) => revision.id));
+      pageToken = page.nextPageToken;
+    } while (pageToken);
+    const position = ids.indexOf(revisionId);
+    return position > 0 ? ids[position - 1] : undefined;
+  }
+
+  /** Name, trash state and checksum of a file; undefined when it no longer exists. */
+  async getFileInfo(fileId: string): Promise<DriveFile | undefined> {
+    try {
+      return await this.requestJson<DriveFile>(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=${CONTENT_FIELDS}`, "GET");
+    } catch (error) {
+      if (googleErrorKind(error) === "missing") return undefined;
+      throw error;
+    }
   }
 
   async createManifestSnapshot(state: RemoteState, deviceId: string, deviceName: string): Promise<RemoteSnapshotMeta> {
@@ -197,10 +296,7 @@ export class GoogleDriveClient {
     };
     const allSnapshots = [snapshot, ...(state.manifest.snapshots ?? [])];
     state.manifest.snapshots = allSnapshots.slice(0, MAX_SNAPSHOTS);
-    const oldSnapshots = allSnapshots.slice(MAX_SNAPSHOTS);
-    for (const old of oldSnapshots) {
-      await this.trashFile(old.fileId);
-    }
+    state.trashAfterSave = [...(state.trashAfterSave ?? []), ...allSnapshots.slice(MAX_SNAPSHOTS).map((old) => old.fileId)];
     return snapshot;
   }
 
@@ -212,97 +308,65 @@ export class GoogleDriveClient {
     deviceName: string,
     maxBackups: number,
     onFileDone?: (path: string) => void
-  ): Promise<BackupMeta> {
-    const backupsFolderId = await this.ensureFolder(BACKUPS_FOLDER_NAME, state.rootFolderId);
-    const createdAt = Date.now();
-    const id = `${createdAt}-${deviceId.slice(0, 8)}`;
-    const safeName = deviceName.replace(/[^a-z0-9_-]+/gi, "-").replace(/^-+|-+$/g, "") || "device";
-    const folderName = `${new Date(createdAt).toISOString().replace(/[:.]/g, "-")}-${safeName}`;
-    const name = `${folderName}.json`;
-    const backupFolderId = await this.ensureFolder(folderName, backupsFolderId);
-
-    const changedFiles = await this.createBackupContentFiles(backupFolderId, filesToBackUp, onFileDone);
-    const backupData: BackupData = { v: 1, id, createdAt, deviceName, kind: "auto", snapshotFiles: true, changedFiles, deletedPaths };
-    const created = await this.createFile(name, backupFolderId, JSON.stringify(backupData, null, 2), "application/json");
-
-    const meta: BackupMeta = {
-      id, fileId: created.id, folderId: backupFolderId, name, kind: "auto", createdAt, deviceName,
-      changedCount: Object.keys(changedFiles).length,
-      deletedCount: deletedPaths.length
-    };
-    const allBackups = [meta, ...(state.manifest.backups ?? [])];
-    state.manifest.backups = allBackups.slice(0, maxBackups);
-    for (const old of allBackups.slice(maxBackups)) {
-      await this.trashFile(old.folderId ?? old.fileId);
-    }
-    return meta;
-  }
-
-  async createManualBackup(
-    state: RemoteState,
-    filesToBackUp: Record<string, BackupFileSource>,
-    label: string,
-    deviceId: string,
-    deviceName: string,
-    onFileDone?: (path: string) => void
-  ): Promise<BackupMeta> {
-    const manualBackupsFolderId = await this.ensureFolder(MANUAL_BACKUPS_FOLDER_NAME, state.rootFolderId);
-    const createdAt = Date.now();
-    const id = `${createdAt}-${deviceId.slice(0, 8)}`;
-    const safeLabel = this.safeName(label) || "manual-backup";
-    const safeDevice = this.safeName(deviceName) || "device";
-    const folderName = `${new Date(createdAt).toISOString().replace(/[:.]/g, "-")}-${safeLabel}-${safeDevice}`;
-    const name = `${folderName}.json`;
-    const backupFolderId = await this.ensureFolder(folderName, manualBackupsFolderId);
-
-    const changedFiles = await this.createBackupContentFiles(backupFolderId, filesToBackUp, onFileDone);
-    const backupData: BackupData = {
-      v: 1,
-      id,
-      createdAt,
-      deviceName,
-      label,
-      kind: "manual",
-      snapshotFiles: true,
-      changedFiles,
-      deletedPaths: []
-    };
-    const created = await this.createFile(name, backupFolderId, JSON.stringify(backupData, null, 2), "application/json");
-
-    const meta: BackupMeta = {
-      id,
-      fileId: created.id,
-      folderId: backupFolderId,
-      name,
-      label,
-      kind: "manual",
-      createdAt,
-      deviceName,
-      changedCount: Object.keys(changedFiles).length,
-      deletedCount: 0
-    };
-    state.manifest.manualBackups = [meta, ...(state.manifest.manualBackups ?? [])];
-    return meta;
-  }
-
-  private async createBackupContentFiles(
-    folderId: string,
-    filesToBackUp: Record<string, BackupFileSource>,
-    onFileDone?: (path: string) => void
-  ): Promise<BackupData["changedFiles"]> {
-    const changedFiles: BackupData["changedFiles"] = {};
+  ): Promise<BackupMeta | undefined> {
+    const writer = this.openBackup(state, { deviceId, deviceName, maxBackups });
     for (const [path, source] of Object.entries(filesToBackUp)) {
-      const backupFileName = this.backupContentName(path);
-      const createdBackupFile = await this.createFile(backupFileName, folderId, source.content, source.mimeType);
-      changedFiles[path] = {
-        driveFileId: createdBackupFile.id,
-        hash: source.hash,
-        size: source.size,
-        mtime: source.mtime
-      };
+      await writer.add(path, source);
       onFileDone?.(path);
     }
-    return changedFiles;
+    return writer.finish(deletedPaths);
+  }
+
+  /** Automatic backup, or a manual one when `label` is given. Nothing is created until the first file is added. */
+  openBackup(state: RemoteState, options: { deviceId: string; deviceName: string; maxBackups: number; label?: string }): BackupWriter {
+    const { deviceId, deviceName, maxBackups, label } = options;
+    const kind = label === undefined ? "auto" : "manual";
+    const createdAt = Date.now();
+    const id = `${createdAt}-${deviceId.slice(0, 8)}`;
+    const name = [
+      new Date(createdAt).toISOString().replace(/[:.]/g, "-"),
+      ...(label === undefined ? [] : [this.safeName(label) || "manual-backup"]),
+      this.safeName(deviceName) || "device"
+    ].join("-");
+    const changedFiles: BackupData["changedFiles"] = {};
+    let folder: Promise<string> | undefined;
+    const openFolder = () => {
+      folder ??= this.ensureFolder(label === undefined ? BACKUPS_FOLDER_NAME : MANUAL_BACKUPS_FOLDER_NAME, state.rootFolderId)
+        .then((parent) => this.ensureFolder(name, parent))
+        .catch((error) => {
+          folder = undefined;
+          throw error;
+        });
+      return folder;
+    };
+    return {
+      has: (path) => path in changedFiles,
+      add: async (path, source) => {
+        const created = await this.createFile(this.backupContentName(path), await openFolder(), source.content, source.mimeType, source.hash);
+        changedFiles[path] = { driveFileId: created.id, hash: source.hash, size: source.size, mtime: source.mtime };
+      },
+      finish: async (deletedPaths) => {
+        const changedCount = Object.keys(changedFiles).length;
+        if (changedCount === 0 && deletedPaths.length === 0) return undefined;
+        const folderId = await openFolder();
+        const data: BackupData = {
+          v: 1, id, createdAt, deviceName, ...(label === undefined ? {} : { label }), kind, snapshotFiles: true, changedFiles, deletedPaths
+        };
+        const created = await this.createFile(`${name}.json`, folderId, JSON.stringify(data, null, 2), "application/json");
+        const meta: BackupMeta = {
+          id, fileId: created.id, folderId, name: `${name}.json`, ...(label === undefined ? {} : { label }), kind, createdAt, deviceName,
+          changedCount, deletedCount: deletedPaths.length
+        };
+        if (kind === "manual") {
+          state.manifest.manualBackups = [meta, ...(state.manifest.manualBackups ?? [])];
+          return meta;
+        }
+        const allBackups = [meta, ...(state.manifest.backups ?? [])];
+        state.manifest.backups = allBackups.slice(0, maxBackups);
+        state.trashAfterSave = [...(state.trashAfterSave ?? []), ...allBackups.slice(maxBackups).map((old) => old.folderId ?? old.fileId)];
+        return meta;
+      }
+    };
   }
 
   private backupContentName(path: string): string {
@@ -318,27 +382,38 @@ export class GoogleDriveClient {
     return this.downloadJson<BackupData>(fileId);
   }
 
-  async downloadFile(fileId: string): Promise<ArrayBuffer> {
-    const token = await this.auth.getValidAccessToken();
-    return this.queue.run(async () => {
-      const response = await requestGoogleUrl({
-        url: `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`,
-        method: "GET",
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      if (response.status < 200 || response.status >= 300) throw statusError(response.status, "Download failed.");
-      return response.arrayBuffer;
-    });
+  async downloadFile(fileId: string, size?: number): Promise<ArrayBuffer> {
+    const response = await this.call("download", { url: `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`, method: "GET" }, { bytes: size });
+    return response.arrayBuffer;
   }
 
-  async uploadVaultFile(path: string, content: string | ArrayBuffer, mimeType: string, filesFolderId: string, existingId?: string): Promise<DriveFile> {
-    if (existingId) return this.updateContent(existingId, content, mimeType);
+  /** An earlier version of a file; Drive keeps them for about 30 days. */
+  async downloadRevision(fileId: string, revisionId: string, size?: number): Promise<ArrayBuffer> {
+    const url = `${DRIVE_API}/files/${encodeURIComponent(fileId)}/revisions/${encodeURIComponent(revisionId)}?alt=media`;
+    const response = await this.call("download of an earlier version", { url, method: "GET" }, { bytes: size });
+    return response.arrayBuffer;
+  }
+
+  async uploadVaultFile(
+    path: string, content: string | ArrayBuffer, mimeType: string, filesFolderId: string, existingId?: string, checks: UploadChecks = {}
+  ): Promise<DriveFile> {
+    if (existingId) {
+      try {
+        const updated = await this.updateContent(existingId, content, mimeType, checks.hash);
+        // Someone put the file into the Drive trash, where it would vanish after 30 days: store it anew instead.
+        if (!updated.trashed) return updated;
+      } catch (error) {
+        if (googleErrorKind(error) !== "missing") throw error;
+      }
+    }
     const parentId = await this.ensureFolderPath(path.split("/").slice(0, -1), filesFolderId);
     const name = path.split("/").pop() || path;
     // Reuse a same-named file already in the folder (e.g. left by an interrupted sync) instead of creating a duplicate.
     const existing = await this.findChild(parentId, name);
-    if (existing && existing.mimeType !== FOLDER_MIME) return this.updateContent(existing.id, content, mimeType);
-    return this.createFile(name, parentId, content, mimeType);
+    if (existing && existing.name === name && existing.mimeType !== FOLDER_MIME && !checks.isUsed?.(existing.id)) {
+      return this.updateContent(existing.id, content, mimeType, checks.hash);
+    }
+    return this.createFile(name, parentId, content, mimeType, checks.hash);
   }
 
   async listVaultFiles(filesFolderId: string): Promise<DriveVaultFile[]> {
@@ -398,6 +473,7 @@ export class GoogleDriveClient {
   ): Promise<DriveFile | undefined> {
     const clauses = [`name = '${escapeDriveQuery(name)}'`, "trashed = false"];
     if (parentId) clauses.push(`'${parentId}' in parents`);
+    else if (!this.allowSharedRoot()) clauses.push("'me' in owners");
     if (mimeType) clauses.push(`mimeType = '${mimeType}'`);
     const query = encodeQuery({
       q: clauses.join(" and "),
@@ -451,53 +527,54 @@ export class GoogleDriveClient {
   }
 
   private async requestJson<T>(url: string, method: string, body?: unknown): Promise<T> {
-    const token = await this.auth.getValidAccessToken();
-    return this.queue.run(async () => {
-      const response = await requestGoogleUrl({
-        url,
-        method,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          ...(body ? { "Content-Type": "application/json" } : {})
-        },
-        body: body ? JSON.stringify(body) : undefined
-      });
-      if (response.status < 200 || response.status >= 300) throw statusError(response.status, "Google Drive request failed.");
-      return response.json as T;
+    const response = await this.call("request", {
+      url,
+      method,
+      ...(body ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {})
     });
+    return response.json as T;
   }
 
-  private async createFile(name: string, parentId: string, content: string | ArrayBuffer, mimeType: string): Promise<DriveFile> {
-    const token = await this.auth.getValidAccessToken();
-    return this.queue.run(async () => {
-      const response = await requestGoogleUrl({
-        url: `${UPLOAD_API}/files?uploadType=multipart&fields=id,name,modifiedTime,size,headRevisionId`,
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": `multipart/related; boundary=${BOUNDARY}`
-        },
-        body: multipartBody({ name, parents: [parentId] }, content, mimeType)
-      });
-      if (response.status < 200 || response.status >= 300) throw statusError(response.status, "Google Drive upload failed.");
-      return response.json as DriveFile;
-    });
+  private async createFile(name: string, parentId: string, content: string | ArrayBuffer, mimeType: string, hash?: string): Promise<DriveFile> {
+    const response = await this.call("upload", {
+      url: `${UPLOAD_API}/files?uploadType=multipart&fields=${CONTENT_FIELDS}`,
+      method: "POST",
+      headers: { "Content-Type": `multipart/related; boundary=${BOUNDARY}` },
+      body: multipartBody({ name, parents: [parentId] }, content, mimeType)
+    }, { bytes: byteSize(content), retryTimeout: false });
+    return this.checkReceived(response.json as DriveFile, hash);
   }
 
-  async updateContent(fileId: string, content: string | ArrayBuffer, mimeType: string): Promise<DriveFile> {
-    const token = await this.auth.getValidAccessToken();
+  async updateContent(fileId: string, content: string | ArrayBuffer, mimeType: string, hash?: string): Promise<DriveFile> {
+    const response = await this.call("upload", {
+      url: `${UPLOAD_API}/files/${encodeURIComponent(fileId)}?uploadType=media&fields=${CONTENT_FIELDS}`,
+      method: "PATCH",
+      headers: { "Content-Type": mimeType },
+      body: content
+    }, { bytes: byteSize(content) });
+    return this.checkReceived(response.json as DriveFile, hash);
+  }
+
+  private checkReceived(file: DriveFile, hash: string | undefined): DriveFile {
+    if (hash && file.sha256Checksum && file.sha256Checksum !== hash) {
+      throw new Error("The file arrived on Google Drive damaged. The next sync will send it again.");
+    }
+    return file;
+  }
+
+  /** Every request to Google goes through here: one place for the sign-in, retries and understandable errors. */
+  private call(action: string, options: RequestUrlParam, limits?: GoogleRequestLimits): Promise<RequestUrlResponse> {
     return this.queue.run(async () => {
-      const response = await requestGoogleUrl({
-        url: `${UPLOAD_API}/files/${encodeURIComponent(fileId)}?uploadType=media&fields=id,name,modifiedTime,size,headRevisionId`,
-        method: "PATCH",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": mimeType
-        },
-        body: content
-      });
-      if (response.status < 200 || response.status >= 300) throw statusError(response.status, "Google Drive update failed.");
-      return response.json as DriveFile;
+      const send = (token: string) => requestGoogleUrl({
+        ...options,
+        headers: { ...options.headers, Authorization: `Bearer ${token}` },
+        throw: false
+      }, limits);
+      let response = await send(await this.auth.getValidAccessToken());
+      // The access may have been withdrawn early (or this device's clock is wrong): one fresh token settles it.
+      if (response.status === 401) response = await send(await this.auth.renewAccessToken());
+      if (response.status < 200 || response.status >= 300) throw googleApiError(response, action);
+      return response;
     });
   }
 }
@@ -520,8 +597,6 @@ function escapeDriveQuery(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 }
 
-function statusError(status: number, message: string): Error & { status?: number } {
-  const error = new Error(`${message} (${status})`) as Error & { status?: number };
-  error.status = status;
-  return error;
+function manifestJson(manifest: RemoteManifest): string {
+  return JSON.stringify(manifest, null, 2);
 }

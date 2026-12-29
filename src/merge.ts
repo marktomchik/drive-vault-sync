@@ -3,76 +3,31 @@ export type MergeResult =
   | { status: "conflict"; reason: string }
   | { status: "no-changes" };
 
+/** Beyond this many changed lines a precise comparison gets slow, so both versions are kept instead. */
+const MAX_EDIT_DISTANCE = 2000;
+
+/** Base lines [start, end) were replaced with `lines`. */
+type Hunk = { start: number; end: number; lines: string[] };
+
+/** Line-based three-way merge. Anything it cannot combine with certainty is reported as a conflict. */
 export class MergeEngine {
   merge(path: string, base: string, local: string, remote: string): MergeResult {
     if (local === remote) return { status: "no-changes" };
     if (base === local) return { status: "merged", content: remote };
     if (base === remote) return { status: "merged", content: local };
-    if (!isSafeMarkdownPath(path)) return { status: "conflict", reason: "Only Markdown files are eligible for automatic merge." };
-
-    const baseLines = splitLines(base);
-    const localLines = splitLines(local);
-    const remoteLines = splitLines(remote);
-    const localInsertions = collectPureInsertions(baseLines, localLines);
-    const remoteInsertions = collectPureInsertions(baseLines, remoteLines);
-    if (localInsertions && remoteInsertions) {
-      return { status: "merged", content: mergeInsertions(baseLines, localInsertions, remoteInsertions).join("") };
+    if (!path.toLowerCase().endsWith(".md")) {
+      return { status: "conflict", reason: "Only Markdown files are eligible for automatic merge." };
     }
 
-    const localChanges = changedLineSet(baseLines, localLines);
-    const remoteChanges = changedLineSet(baseLines, remoteLines);
-
-    for (const line of localChanges) {
-      if (remoteChanges.has(line)) return { status: "conflict", reason: "Both devices changed the same line." };
-      if (isDeletionAgainstEdit(line, baseLines, localLines, remoteLines)) {
-        return { status: "conflict", reason: "One device deleted content changed by another device." };
-      }
+    // Splitting on "\n" keeps the end of the file as an element of its own, so a missing last line break survives.
+    const baseLines = base.split("\n");
+    const localHunks = diffLines(baseLines, local.split("\n"));
+    const remoteHunks = diffLines(baseLines, remote.split("\n"));
+    if (!localHunks || !remoteHunks) {
+      return { status: "conflict", reason: "The versions differ too much to be combined." };
     }
-
-    const merged = localLines.slice();
-    for (const line of remoteChanges) {
-      if (line >= baseLines.length) {
-        merged.push(...remoteLines.slice(baseLines.length));
-        continue;
-      }
-      const remoteLine = remoteLines[line];
-      if (remoteLine !== undefined) merged[line] = remoteLine;
-    }
-
-    if (sameParagraphChanged(baseLines, localChanges, remoteChanges)) {
-      return { status: "conflict", reason: "Both devices changed the same paragraph." };
-    }
-
-    return { status: "merged", content: merged.join("") };
+    return combine(baseLines, localHunks, remoteHunks);
   }
-}
-
-function collectPureInsertions(base: string[], changed: string[]): Map<number, string[]> | null {
-  const insertions = new Map<number, string[]>();
-  let baseIndex = 0;
-  let changedIndex = 0;
-  while (changedIndex < changed.length) {
-    if (baseIndex < base.length && changed[changedIndex] === base[baseIndex]) {
-      baseIndex += 1;
-      changedIndex += 1;
-      continue;
-    }
-    const bucket = insertions.get(baseIndex) ?? [];
-    bucket.push(changed[changedIndex]);
-    insertions.set(baseIndex, bucket);
-    changedIndex += 1;
-  }
-  return baseIndex === base.length ? insertions : null;
-}
-
-function mergeInsertions(base: string[], local: Map<number, string[]>, remote: Map<number, string[]>): string[] {
-  const result: string[] = [];
-  for (let index = 0; index <= base.length; index += 1) {
-    result.push(...(local.get(index) ?? []));
-    result.push(...(remote.get(index) ?? []));
-    if (index < base.length) result.push(base[index]);
-  }
-  return result;
 }
 
 export function mergeText(base: string, local: string, remote: string): { clean: boolean; text: string } {
@@ -81,49 +36,115 @@ export function mergeText(base: string, local: string, remote: string): { clean:
   return { clean: true, text: result.status === "no-changes" ? local : result.content };
 }
 
-function isSafeMarkdownPath(path: string): boolean {
-  const lower = path.toLowerCase();
-  if (!lower.endsWith(".md")) return false;
-  return !lower.endsWith(".json") && !lower.endsWith(".canvas") && !lower.endsWith(".base");
-}
-
-function splitLines(value: string): string[] {
-  const matches = value.match(/[^\n]*\n|[^\n]+$/g);
-  return matches ?? [];
-}
-
-function changedLineSet(base: string[], changed: string[]): Set<number> {
-  const result = new Set<number>();
-  const length = Math.max(base.length, changed.length);
-  for (let index = 0; index < length; index += 1) {
-    if (base[index] !== changed[index]) result.add(index);
+function combine(base: string[], local: Hunk[], remote: Hunk[]): MergeResult {
+  const output: string[] = [];
+  let position = 0;
+  let l = 0;
+  let r = 0;
+  const apply = (hunk: Hunk) => {
+    output.push(...base.slice(position, hunk.start), ...hunk.lines);
+    position = hunk.end;
+  };
+  while (l < local.length || r < remote.length) {
+    const mine = local[l];
+    const theirs = remote[r];
+    if (!theirs || (mine && mine.end < theirs.start)) {
+      apply(mine);
+      l += 1;
+      continue;
+    }
+    if (!mine || theirs.end < mine.start) {
+      apply(theirs);
+      r += 1;
+      continue;
+    }
+    // The two changes overlap or touch each other.
+    if (sameHunk(mine, theirs)) {
+      apply(mine);
+    } else if (mine.start === mine.end && theirs.start === theirs.end && mine.start === theirs.start) {
+      apply({ start: mine.start, end: mine.end, lines: [...mine.lines, ...theirs.lines] });
+    } else {
+      return { status: "conflict", reason: "Both devices changed the same place." };
+    }
+    l += 1;
+    r += 1;
   }
-  return result;
+  output.push(...base.slice(position));
+  return { status: "merged", content: output.join("\n") };
 }
 
-function isDeletionAgainstEdit(line: number, base: string[], local: string[], remote: string[]): boolean {
-  const baseLine = base[line];
-  if (baseLine === undefined) return false;
-  const localDeleted = local[line] === undefined;
-  const remoteDeleted = remote[line] === undefined;
-  const localEdited = local[line] !== undefined && local[line] !== baseLine;
-  const remoteEdited = remote[line] !== undefined && remote[line] !== baseLine;
-  return (localDeleted && remoteEdited) || (remoteDeleted && localEdited);
+function sameHunk(a: Hunk, b: Hunk): boolean {
+  return a.start === b.start && a.end === b.end && a.lines.length === b.lines.length
+    && a.lines.every((line, index) => line === b.lines[index]);
 }
 
-function sameParagraphChanged(baseLines: string[], localChanges: Set<number>, remoteChanges: Set<number>): boolean {
-  for (const localLine of localChanges) {
-    for (const remoteLine of remoteChanges) {
-      if (paragraphId(baseLines, localLine) === paragraphId(baseLines, remoteLine)) return true;
+/** Myers' O(ND) comparison; undefined when the texts are too far apart. */
+function diffLines(before: string[], after: string[]): Hunk[] | undefined {
+  let head = 0;
+  while (head < before.length && head < after.length && before[head] === after[head]) head += 1;
+  let tail = 0;
+  while (
+    tail < before.length - head && tail < after.length - head
+    && before[before.length - 1 - tail] === after[after.length - 1 - tail]
+  ) tail += 1;
+  const n = before.length - head - tail;
+  const m = after.length - head - tail;
+  if (n === 0 && m === 0) return [];
+  if (n === 0 || m === 0) return [{ start: head, end: head + n, lines: after.slice(head, head + m) }];
+
+  const limit = Math.min(n + m, MAX_EDIT_DISTANCE);
+  const offset = limit + 1;
+  const furthest = new Int32Array(2 * limit + 3);
+  const trace: Int32Array[] = [];
+  let distance = -1;
+  search:
+  for (let d = 0; d <= limit; d += 1) {
+    trace.push(furthest.slice(offset - d - 1, offset + d + 2));
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && furthest[offset + k - 1] < furthest[offset + k + 1])
+        ? furthest[offset + k + 1]
+        : furthest[offset + k - 1] + 1;
+      let y = x - k;
+      while (x < n && y < m && before[head + x] === after[head + y]) {
+        x += 1;
+        y += 1;
+      }
+      furthest[offset + k] = x;
+      if (x >= n && y >= m) {
+        distance = d;
+        break search;
+      }
     }
   }
-  return false;
-}
+  if (distance < 0) return undefined;
 
-function paragraphId(lines: string[], line: number): number {
-  let id = 0;
-  for (let index = 0; index <= Math.min(line, lines.length - 1); index += 1) {
-    if (lines[index].trim() === "") id += 1;
+  const hunks: Hunk[] = [];
+  let x = n;
+  let y = m;
+  const record = (startX: number, endX: number, startY: number, endY: number) => {
+    const previous = hunks[hunks.length - 1];
+    const lines = after.slice(head + startY, head + endY);
+    if (previous && previous.start === head + endX) {
+      previous.start = head + startX;
+      previous.lines = [...lines, ...previous.lines];
+    } else {
+      hunks.push({ start: head + startX, end: head + endX, lines });
+    }
+  };
+  for (let d = distance; d > 0; d -= 1) {
+    const row = trace[d];
+    const at = (k: number) => row[k + d + 1];
+    const k = x - y;
+    const down = k === -d || (k !== d && at(k - 1) < at(k + 1));
+    const previousK = down ? k + 1 : k - 1;
+    const previousX = at(previousK);
+    const previousY = previousX - previousK;
+    // Skip the unchanged run that followed this edit.
+    const editEndX = down ? previousX : previousX + 1;
+    const editEndY = down ? previousY + 1 : previousY;
+    record(previousX, editEndX, previousY, editEndY);
+    x = previousX;
+    y = previousY;
   }
-  return id;
+  return hunks.reverse();
 }

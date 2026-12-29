@@ -12,15 +12,16 @@ globalThis.window = globalThis;
 /**
  * @param {Record<string, string[]>} modules e.g. { sync: ["SyncEngine"] } for src/sync.ts
  * @param {string} [dialogs] Module source that replaces src/modals.ts, so a test can answer the dialogs.
+ * @param {string} [root] Folder that holds the src/ to build; this checkout by default.
  */
-export async function loadSource(modules, dialogs) {
+export async function loadSource(modules, dialogs, root = process.cwd()) {
   const directory = mkdtempSync(path.join(tmpdir(), "dvs-test-"));
   const outfile = path.join(directory, "source.mjs");
   try {
     await build({
       stdin: {
         contents: Object.entries(modules).map(([file, names]) => `export { ${names.join(", ")} } from "./src/${file}";`).join("\n"),
-        resolveDir: process.cwd(),
+        resolveDir: root,
         loader: "ts"
       },
       outfile,

@@ -248,7 +248,7 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
       .addButton((button) => button.setButtonText("Download").setCta().onClick(() => void this.runFirstSync("cloud-to-local")));
     new Setting(containerEl)
       .setName("Upload this vault")
-      .setDesc("For your first device. The cloud copy is replaced with this vault, and other devices follow it.")
+      .setDesc("For your first device, when Google Drive has no copy yet. An existing cloud copy is never replaced here.")
       .addButton((button) => button.setButtonText("Upload").setWarning().onClick(() => void this.runFirstSync("local-to-cloud")));
   }
 

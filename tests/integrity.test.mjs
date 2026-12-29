@@ -217,6 +217,59 @@ test("3. a download that arrives damaged is never written into the note", async 
   assert.equal(A.get("n.md"), "a longer new version\n");
 });
 
+test("3. a merged note cut off in the middle and then edited, moved or deleted comes back complete", async () => {
+  for (const next of ["edit", "move", "delete", "nothing", "again"]) {
+    const { A, B } = await pair({ "n.md": "a\nb\nc\n", "k.md": "k\n" });
+    A.put("n.md", "from A\na\nb\nc\n");
+    await A.sync();
+    B.put("n.md", "a\nb\nc\nfrom B\n");
+    const stop = () => {
+      let dead = false;
+      B.state.crash = (what, path, content) => {
+        if (!dead && what === "write") B.put(path, toBytes(content).slice(0, 9));
+        dead = true;
+        throw new Error("closed");
+      };
+    };
+    stop();
+    await B.sync().catch(() => undefined);
+    if (next === "again") { stop(); await B.sync().catch(() => undefined); }
+    B.state.crash = undefined;
+    if (next === "edit") B.put("n.md", `${B.get("n.md")}typed later\n`);
+    if (next === "move") B.rename("n.md", "moved.md");
+    if (next === "delete") B.remove("n.md");
+    ui.conflict = () => "keep-both";
+    await settle(B, A);
+    same(A, B);
+    for (const text of ["from A", "from B", ...(next === "edit" ? ["typed later"] : [])]) assert.match(readable(A), new RegExp(text), next);
+  }
+});
+
+test("3. two devices send one note at the same moment and a third one moves it", async () => {
+  const { cloud, A, B } = await pair({ "n.md": "base\n", "k.md": "k\n" });
+  B.put("n.md", "from B\n");
+  await B.sync();
+  // Device A's upload arrived, but it was closed before saving the index.
+  cloud.write([...cloud.files.values()].find((file) => file.id === cloud.manifest().files["n.md"].driveFileId), "from A\n");
+  B.rename("n.md", "moved.md");
+  await B.sync();
+  await A.sync();
+  assert.equal(A.get("moved.md"), "from B\n");
+});
+
+test("3. a note deleted here arrives again even if its file on Drive holds the version known from before", async () => {
+  const { cloud, A, B } = await pair({ "n.md": "known\n", "k.md": "k\n" });
+  A.remove("n.md");
+  await A.sync();
+  B.put("n.md", "written on B\n");
+  ui.remoteDelete = () => "keep-local";
+  await B.sync();
+  // An upload of the known version was cut off before its index: the file's newest revision is not the indexed one.
+  cloud.write(cloud.files.get(cloud.manifest().files["n.md"].driveFileId), "known\n");
+  await A.sync();
+  assert.equal(A.get("n.md"), "written on B\n");
+});
+
 // 4 -------------------------------------------------------------------------
 test("4. a damaged, empty or missing cloud index stops the sync and explains why", async () => {
   const cases = {
@@ -322,6 +375,16 @@ test("6. renaming notes and folders, also with identical and empty files inside"
   same(A, B);
   assert.equal(B.get("New/5.md"), "five");
   assert.equal(B.list().length, 8);
+});
+
+test("6. a note moved to another folder and back later stays everywhere", async () => {
+  const { A, B } = await pair({ "n.md": "text\n", "k.md": "k" });
+  A.rename("n.md", "Other/n.md");
+  await settle(A, B);
+  A.rename("Other/n.md", "n.md");
+  await settle(A, B);
+  same(A, B);
+  assert.equal(B.get("n.md"), "text\n");
 });
 
 test("6. renamed on one device while edited on the other keeps the edit", async () => {

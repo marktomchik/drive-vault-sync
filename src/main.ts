@@ -65,6 +65,7 @@ const DEFERRED_RETRY_MS = EDIT_QUIET_MS + 3000;
 const EXTERNAL_POLL_INTERVAL_MS = 60000;
 /** Folder name used by earlier releases; settings and sign-in are imported from it once. */
 const LEGACY_PLUGIN_ID = "google-drive-vault-sync";
+const SETTINGS_UNREADABLE = "The Drive Vault Sync settings file (data.json) is unreadable, so syncing is stopped to protect your notes. Restart Obsidian; if that does not help, reinstall the plugin and sign in again.";
 
 export default class DriveVaultSyncPlugin extends Plugin {
   settings: DriveVaultSyncSettings = { ...DEFAULT_SETTINGS };
@@ -137,6 +138,8 @@ export default class DriveVaultSyncPlugin extends Plugin {
     );
     this.auth.setAuth(this.pluginData.auth);
     this.drive = new GoogleDriveClient(this.auth, this.queue);
+    // A vault that already syncs with a folder someone shared keeps doing so; a new one never joins such a folder by name.
+    this.drive.allowSharedRoot = () => Object.keys(this.pluginData.index ?? {}).length > 0;
     this.provider = new GoogleDriveProvider(
       this.drive,
       () => this.settings.remoteFolderName,
@@ -158,6 +161,10 @@ export default class DriveVaultSyncPlugin extends Plugin {
       offlineQueue: this.offlineQueue,
       getRemoteFolderName: () => this.settings.remoteFolderName,
       getVaultId: () => this.getVaultId(),
+      getCloudLink: () => this.pluginData.cloudLink,
+      setCloudLink: (cloudLink) => this.savePluginData({ cloudLink }),
+      getPendingWrites: () => this.pluginData.pendingWrites ?? {},
+      setPendingWrites: (pendingWrites) => this.savePluginDataNow({ pendingWrites }),
       getIndex: () => this.pluginData.index ?? {},
       setIndex: async (index) => this.savePluginData({ index }),
       getLocalManifest: () => this.pluginData.localManifest,
@@ -291,16 +298,20 @@ export default class DriveVaultSyncPlugin extends Plugin {
     const parse = async (path: string): Promise<StoredPluginData | undefined> => {
       try {
         if (!(await adapter.exists(path))) return undefined;
-        return JSON.parse(await adapter.read(path)) as StoredPluginData;
+        const data: unknown = JSON.parse(await adapter.read(path));
+        return typeof data === "object" && data !== null && !Array.isArray(data) ? data : undefined;
       } catch {
         return undefined;
       }
     };
-    for (const path of [this.dataFilePath, this.dataBackupPath, `${this.dataFilePath}.tmp`]) {
+    // Without data.json the last save was cut off right before its final step: then the temporary file is the newest one.
+    const tmpPath = `${this.dataFilePath}.tmp`;
+    const hasDataFile = await adapter.exists(this.dataFilePath).catch(() => true);
+    for (const path of hasDataFile ? [this.dataFilePath, this.dataBackupPath, tmpPath] : [tmpPath, this.dataBackupPath]) {
       const data = await parse(path);
       if (!data) continue;
       this.cachedRawData = data;
-      if (path !== this.dataFilePath) new Notice("Drive Vault Sync: the settings file was damaged, so the last good copy was restored.");
+      if (hasDataFile && path !== this.dataFilePath) new Notice("Drive Vault Sync: the settings file was damaged, so the last good copy was restored.");
       return data;
     }
     try {
@@ -331,6 +342,8 @@ export default class DriveVaultSyncPlugin extends Plugin {
     const settings: DriveVaultSyncSettings = {
       ...DEFAULT_SETTINGS,
       ignoredPaths: defaultsIgnored,
+      // An update must not change how an existing vault behaves: these were on by default up to 1.3.4.
+      ...(data ? { externalTrashOriginals: true, externalDedupe: true } : {}),
       ...(data?.settings ?? {})
     };
     if (!data?.settings?.ignoredPaths) settings.ignoredPaths = defaultsIgnored;
@@ -344,7 +357,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
       delete (settings as unknown as Record<string, unknown>)[key];
     }
     if (!settings.externalImportMigrated130) {
-      settings.externalImportMode = "on";
+      if (data) settings.externalImportMode = "on";
       settings.externalImportMigrated130 = true;
     }
     this.settings = settings;
@@ -370,6 +383,8 @@ export default class DriveVaultSyncPlugin extends Plugin {
       syncStatus: data?.syncStatus?.state === "syncing"
         ? { ...data.syncStatus, state: data.auth ? "idle" : "disconnected" }
         : data?.syncStatus ?? { state: data?.auth ? "idle" : "disconnected" },
+      cloudLink: data?.cloudLink,
+      pendingWrites: data?.pendingWrites,
       lastRemoteUpdatedAt: data?.lastRemoteUpdatedAt,
       lastRemoteCommandId: data?.lastRemoteCommandId,
       lastRemoteManifestVersion: data?.lastRemoteManifestVersion,
@@ -386,6 +401,14 @@ export default class DriveVaultSyncPlugin extends Plugin {
     delete next.settings;
     this.pluginData = { ...this.pluginData, ...next };
     return this.scheduleDataSave();
+  }
+
+  /** Like savePluginData, but on disk when it returns and an error if that failed. Used before notes are changed. */
+  private async savePluginDataNow(data: Partial<StoredPluginData>): Promise<void> {
+    this.pluginData = { ...this.pluginData, ...data };
+    const run = this.dataWriteChain.then(() => this.writePluginData());
+    this.dataWriteChain = run.catch(() => undefined);
+    return run;
   }
 
   /** Coalesces bursts of saves (a sync updates state many times) into one disk write. */
@@ -585,15 +608,17 @@ export default class DriveVaultSyncPlugin extends Plugin {
       const knownIds = new Set(Object.values(state.manifest.files).map((file) => file.driveFileId));
       if (state.manifestFileId) knownIds.add(state.manifestFileId);
       const adopted = this.pluginData.externalAdopted ?? {};
+      const driveTimes = new Map<string, number>();
       const candidates = await findChangedExternalFiles(
         this.drive,
         new ExternalPathResolver(this.drive, state.filesFolderId, state.rootFolderId),
         externalScanSince(this.pluginData.lastExternalScanAt),
         knownIds,
         (path) => this.isIgnoredBySettings(path),
-        alreadyAdopted(adopted)
+        alreadyAdopted(adopted),
+        driveTimes
       );
-      const preview = planExternalImport(state.manifest, candidates, adopted, this.externalMaxBytes());
+      const preview = planExternalImport(state.manifest, candidates, adopted, this.externalMaxBytes(), driveTimes);
       await this.appendSyncLog("external-import-preview", { count: preview.plan.length, skipped: countSkipReasons(preview.skipped) });
       notice.hide();
       new ExternalPreviewModal(this.app, preview, this.settings.externalImportMode === "on", (count) => this.approveExternalImport(count)).open();
@@ -708,6 +733,11 @@ export default class DriveVaultSyncPlugin extends Plugin {
     if (this.syncRunning || this.syncEngine?.isRunning()) {
       await this.appendSyncLog("sync-skipped-already-running", { manual, syncRunning: this.syncRunning, engineRunning: this.syncEngine?.isRunning() });
       if (manual) this.openProgressModal();
+      return;
+    }
+    if (this.dataLoadFailed) {
+      await this.appendSyncLog("sync-skipped-settings-unreadable", { manual });
+      if (manual) new Notice(SETTINGS_UNREADABLE);
       return;
     }
     if (!this.getStoredAuth()) {
@@ -914,12 +944,12 @@ export default class DriveVaultSyncPlugin extends Plugin {
     }
   }
 
-  private async resetCloudFromLocal() {
+  private async resetCloudFromLocal(firstSync = false) {
     this.requireConnected();
     await this.setSyncStatus({ ...this.pluginData.syncStatus, state: "syncing", lastStartedAt: Date.now(), lastError: undefined });
     this.openProgressModal();
     try {
-      const summary = await this.syncEngine.resetCloudFromLocal();
+      const summary = await this.syncEngine.resetCloudFromLocal({ firstSync });
       await this.recordSyncSuccess(summary);
       await this.markInitialSyncCompleted();
     } catch (error) {
@@ -964,7 +994,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
     const confirmed = await confirmDangerAction(
       this.app,
       "Replace the cloud copy with this vault?",
-      "The files currently in Google Drive are moved to the Google Drive trash (and backed up first), this vault is uploaded as the new cloud copy, and your other devices will replace their files with it on their next sync.",
+      "The cloud copy becomes identical to this vault. Changed and missing files are backed up first, and the old versions go to the Google Drive trash. On their next sync your other devices take over the result; files changed there meanwhile are kept.",
       "Replace cloud copy"
     );
     if (confirmed) await this.resetCloudFromLocal();
@@ -994,7 +1024,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
       return;
     }
     if (!(await confirmResetIndex(this.app))) return;
-    await this.savePluginData({ index: {}, localManifest: undefined });
+    await this.savePluginData({ index: {}, localManifest: undefined, cloudLink: undefined, pendingWrites: {} });
     new Notice("The sync state of this device was reset. The next sync compares every file.");
   }
 
@@ -1221,6 +1251,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
   }
 
   private requireConnected() {
+    if (this.dataLoadFailed) throw new Error(SETTINGS_UNREADABLE);
     if (!this.getStoredAuth()) throw new Error("Connect Google Drive first.");
   }
 
@@ -1250,13 +1281,24 @@ export default class DriveVaultSyncPlugin extends Plugin {
       return;
     }
     if (direction === "local-to-cloud") {
+      const localFiles = this.app.vault.getFiles().filter((file) => !this.isIgnoredBySettings(file.path)).length;
       const confirmed = await confirmDangerAction(
         this.app,
         "Upload this vault to Google Drive?",
-        "If the Google Drive folder already contains a vault from another device, it is replaced by this one (the old files are backed up first and moved to the Google Drive trash).",
+        `${localFiles} files are uploaded to the folder “${this.settings.remoteFolderName}” in your Google Drive. Nothing changes in this vault. If the folder already holds a synced vault, the upload stops and nothing is replaced.`,
         "Upload this vault"
       );
-      if (confirmed) await this.resetCloudFromLocal();
+      if (confirmed) await this.resetCloudFromLocal(true);
+      return;
+    }
+    const comparison = await this.syncEngine.compareWithCloud();
+    if (comparison.looksLikeAnotherVault && !(await confirmDangerAction(
+      this.app,
+      "This looks like a different vault",
+      `Google Drive holds ${comparison.cloudFiles} files and this vault ${comparison.localFiles}, but only ${comparison.common} have the same name. Going on mixes two vaults. To keep them apart, cancel and choose another Google Drive folder name for this vault in the settings.`,
+      "Mix them anyway"
+    ))) {
+      this.onConnectionChange?.();
       return;
     }
     const localOnlyPaths = await this.listLocalOnlyPaths();

@@ -1,3 +1,4 @@
+import { GoogleApiError } from "./googleRequest";
 import { sleep } from "./utils";
 
 export class RequestQueue {
@@ -47,10 +48,7 @@ export class RequestQueue {
       try {
         return await task();
       } catch (error) {
-        const status = getStatus(error);
-        if (!status || ![403, 429, 500, 502, 503, 504].includes(status) || attempt >= maxRetries) {
-          throw error;
-        }
+        if (attempt >= maxRetries || !isWorthRetrying(error)) throw error;
         const jitter = Math.floor(Math.random() * 350);
         const delay = Math.min(30000, 750 * 2 ** attempt) + jitter;
         attempt += 1;
@@ -58,6 +56,13 @@ export class RequestQueue {
       }
     }
   }
+}
+
+/** A full Drive, a revoked sign-in or a forbidden file stays that way: only temporary problems are repeated. */
+function isWorthRetrying(error: unknown): boolean {
+  if (error instanceof GoogleApiError) return error.kind === "rate" || error.status >= 500;
+  const status = getStatus(error);
+  return status !== undefined && [403, 429, 500, 502, 503, 504].includes(status);
 }
 
 function getStatus(error: unknown): number | undefined {

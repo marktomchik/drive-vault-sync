@@ -11,11 +11,14 @@ function createEngine(local, cloud) {
   const files = {};
   for (const [path, hash] of Object.entries(cloud)) files[path] = { path, hash, driveFileId: `id-${path}`, revision: "r1", size: 1, deleted: false };
   const engine = new SyncEngine({
-    scanner: { scan: async () => local, readText: async (path) => `text of ${path}` },
-    provider: { prepare: async () => ({ manifest: { files }, filesFolderId: "f" }), download: async (path) => ({ content: `cloud ${path}`, isText: true }) },
+    scanner: { scan: async () => local, read: async (path) => `text of ${path}` },
+    provider: { prepare: async () => ({ manifest: { files }, filesFolderId: "f" }), download: async (path) => ({ content: `cloud ${path}`, isText: true }), save: async () => ({ contested: [], changedByOthers: false }) },
     drive: { saveManifest: async () => {} },
     getBackupEnabled: () => false,
     setIndex: async (index) => { result.index = index; },
+    getIndex: () => ({}),
+    getLocalManifest: () => undefined,
+    setLocalManifest: async () => {},
     getDeviceId: () => "dev",
     getDeviceName: () => "PC"
   });
@@ -57,7 +60,7 @@ test("a local file missing from the cloud and not kept is deleted", async () => 
 
 test("if the local copy cannot be read, the file is downloaded instead", async () => {
   const { engine, result } = createEngine({ "a.md": localFile("H1") }, { "a.md": "H1" });
-  engine.options.scanner.readText = async () => { throw new Error("locked"); };
+  engine.options.scanner.read = async () => { throw new Error("locked"); };
   assert.equal((await engine.resetLocalFromCloud([])).downloads, 1);
   assert.deepEqual(result.writes, ["a.md"]);
 });

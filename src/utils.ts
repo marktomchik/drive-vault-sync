@@ -1,4 +1,4 @@
-import { TFile, TFolder, Vault, normalizePath } from "obsidian";
+import { Platform, TFile, TFolder, Vault, normalizePath } from "obsidian";
 
 const TEXT_EXTENSIONS = new Set([
   "md",
@@ -65,6 +65,56 @@ export function isLikelyText(path: string): boolean {
   return TEXT_EXTENSIONS.has(getExtension(path));
 }
 
+/**
+ * The text of these bytes, or undefined when they are not plain UTF-8 and turning them into text and
+ * back would change them. A byte order mark stays part of the text.
+ */
+export function decodeExact(bytes: ArrayBuffer | Uint8Array): string | undefined {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Text files as text when that is lossless, everything else as bytes. */
+export function contentFor(path: string, bytes: ArrayBuffer): string | ArrayBuffer {
+  return isLikelyText(path) ? decodeExact(bytes) ?? bytes : bytes;
+}
+
+export function toBytes(data: string | ArrayBuffer): ArrayBuffer {
+  return typeof data === "string" ? new TextEncoder().encode(data).buffer : data;
+}
+
+// eslint-disable-next-line no-control-regex -- control characters are exactly what is looked for
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/**
+ * False for paths no Obsidian note can have: they would leave the vault or land in a hidden folder such as
+ * `.obsidian/plugins`. The cloud index is only a file on Google Drive, so its paths are never trusted.
+ */
+export function isSafeVaultPath(path: unknown): path is string {
+  if (typeof path !== "string" || path === "" || path.includes("\\") || CONTROL_CHARS.test(path)) return false;
+  if (/^[a-z]:/i.test(path)) return false;
+  return path.split("/").every((part) => part !== "" && !part.startsWith("."));
+}
+
+const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+/** Why this device cannot store a file under this name, or undefined when it can. */
+export function unstorableReason(path: string): string | undefined {
+  if (!Platform.isWin && !Platform.isAndroidApp) return undefined;
+  const system = Platform.isWin ? "Windows" : "Android";
+  for (const part of path.split("/")) {
+    const char = /[<>:"|?*]/.exec(part)?.[0];
+    if (char) return `${system} does not allow “${char}” in file names. Rename the file on another device; it stays safe in the cloud.`;
+    if (Platform.isWin && (/[. ]$/.test(part) || WINDOWS_RESERVED.test(part))) {
+      return `Windows does not allow the name “${part}”. Rename the file on another device; it stays safe in the cloud.`;
+    }
+  }
+  return undefined;
+}
+
 export async function sha256Hex(data: string | ArrayBuffer): Promise<string> {
   const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
   const digest = await crypto.subtle.digest("SHA-256", bytes);
@@ -123,6 +173,35 @@ export function parentFolder(path: string): string {
 
 const MAX_WRITE_COLLISION_RETRIES = 5;
 
+/**
+ * Like writeVaultFile, but fails when the path is taken by something else (a folder, or a name that differs only in
+ * upper/lower case) instead of putting the content elsewhere: the sync must know where a note really ended up.
+ */
+export async function writeVaultFileStrict(vault: Vault, path: string, data: string | ArrayBuffer): Promise<void> {
+  const normalized = normalizeVaultPath(path);
+  // Written as bytes, because a text write may drop the byte order mark.
+  const content = typeof data === "string" && data.startsWith("\uFEFF") ? toBytes(data) : data;
+  if (isHiddenPath(normalized)) return writeVaultFile(vault, normalized, content);
+  const folder = parentFolder(normalized);
+  if (folder) await ensureFolder(vault, folder);
+  const existing = vault.getAbstractFileByPath(normalized);
+  if (existing instanceof TFolder) throw new Error("A folder with the same name is in the way.");
+  if (existing instanceof TFile) {
+    if (typeof content === "string") await vault.modify(existing, content);
+    else await vault.modifyBinary(existing, content);
+    return;
+  }
+  try {
+    if (typeof content === "string") await vault.create(normalized, content);
+    else await vault.createBinary(normalized, content);
+  } catch (error) {
+    if (/already exists/i.test(error instanceof Error ? error.message : String(error))) {
+      throw new Error("Another file has the same name with different upper or lower case letters. Rename one of them.");
+    }
+    throw error;
+  }
+}
+
 export async function writeVaultFile(vault: Vault, path: string, data: string | ArrayBuffer, depth = 0): Promise<void> {
   const normalized = normalizeVaultPath(path);
   if (isHiddenPath(normalized)) {
@@ -170,7 +249,15 @@ export async function writeVaultFile(vault: Vault, path: string, data: string | 
   }
 }
 
-export function conflictPath(path: string, source: string): string {
+/** Name for a second version of a file; `isTaken` keeps it from landing on a copy made in the same minute. */
+export function conflictPath(path: string, source: string, isTaken?: (path: string) => boolean): string {
+  const label = source.replace(UNSAFE_FILENAME_CHARS, "-").replace(/^[. ]+|[. ]+$/g, "").slice(0, 60) || "device";
+  let candidate = conflictPathFor(path, label);
+  for (let count = 2; isTaken?.(candidate); count += 1) candidate = conflictPathFor(path, `${label} (${count})`);
+  return candidate;
+}
+
+function conflictPathFor(path: string, source: string): string {
   const date = new Date();
   const stamp = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")} ${String(date.getHours()).padStart(2, "0")}${String(date.getMinutes()).padStart(2, "0")}`;
   const slash = path.lastIndexOf("/");
@@ -185,7 +272,8 @@ export function deletedCopyPath(path: string): string {
   return conflictPath(path, "deleted");
 }
 
-const UNSAFE_FILENAME_CHARS = /[\\/:*?"<>|]/g;
+// eslint-disable-next-line no-control-regex -- control characters are exactly what is looked for
+const UNSAFE_FILENAME_CHARS = /[\\/:*?"<>|\u0000-\u001f]/g;
 const CONFLICT_SUFFIX = / \(conflict [0-9a-z]{4,8}\)/g;
 
 /** Flat, short, collision-free path for a file that could not be written to its real location. */

@@ -1,5 +1,18 @@
 import { GoogleDriveClient } from "./drive";
-import { LocalFile, RemoteChange, RemoteFile, RemoteMetadata, RemoteState } from "./types";
+import { googleErrorKind } from "./googleRequest";
+import { LocalFile, ManifestSaveResult, RemoteChange, RemoteFile, RemoteFileMeta, RemoteMetadata, RemoteState } from "./types";
+import { contentFor, isLikelyText, sha256Hex } from "./utils";
+
+/** Thrown when the index turned out to be older than the file this device uploaded last. */
+export class OutdatedIndexEntry extends Error {
+  constructor(path: string) {
+    super(`The cloud index is behind the uploaded file: ${path}`);
+    this.name = "OutdatedIndexEntry";
+  }
+}
+
+/** A mismatch younger than this may just be another device in the middle of its sync. */
+const HEAL_AFTER_MS = 10 * 60 * 1000;
 
 export interface SyncProvider {
   listChanges(): Promise<RemoteChange[]>;
@@ -30,8 +43,9 @@ export class GoogleDriveProvider implements SyncProvider {
     return this.state;
   }
 
-  async save(): Promise<void> {
-    await this.drive.saveManifest(this.getState());
+  async save(): Promise<ManifestSaveResult> {
+    const result = (await this.drive.saveManifest(this.getState())) as ManifestSaveResult | undefined;
+    return result ?? { contested: [], changedByOthers: false };
   }
 
   async listChanges(): Promise<RemoteChange[]> {
@@ -56,7 +70,8 @@ export class GoogleDriveProvider implements SyncProvider {
       file.content,
       mimeType(file.path, file.isText),
       state.filesFolderId,
-      existing?.deleted ? undefined : existing?.driveFileId
+      existing?.deleted ? undefined : existing?.driveFileId,
+      { hash: file.hash, isUsed: (id) => Object.values(state.manifest.files).some((other) => !other.deleted && other.driveFileId === id) }
     );
     state.manifest.files[file.path] = {
       path: file.path,
@@ -72,16 +87,64 @@ export class GoogleDriveProvider implements SyncProvider {
     };
   }
 
-  async download(path: string): Promise<RemoteFile> {
+  /**
+   * The content the index describes, verified byte for byte.
+   * @param lastSyncedHash What this device uploaded or downloaded last; see OutdatedIndexEntry.
+   */
+  async download(path: string, lastSyncedHash?: string | null): Promise<RemoteFile> {
+    const entry = this.getState().manifest.files[path];
+    if (!entry || !entry.driveFileId || entry.deleted) throw new Error(`Remote file not found: ${path}`);
+    const data = await this.downloadVerified(path, entry, lastSyncedHash);
+    const current = this.getState().manifest.files[path] ?? entry;
     const metadata = await this.getMetadata(path);
-    if (!metadata || !metadata.fileId || metadata.deleted) throw new Error(`Remote file not found: ${path}`);
-    const data = await this.drive.downloadFile(metadata.fileId);
-    const isText = isTextPath(path);
-    return {
-      ...metadata,
-      content: isText ? new TextDecoder().decode(data) : data,
-      isText
-    };
+    const content = contentFor(path, data);
+    return { ...metadata, path, hash: current.hash, modifiedTime: metadata?.modifiedTime ?? null, deleted: false, content, isText: typeof content === "string" };
+  }
+
+  private async downloadVerified(path: string, entry: RemoteFileMeta, lastSyncedHash?: string | null): Promise<ArrayBuffer> {
+    const data = await this.drive.downloadFile(entry.driveFileId, entry.size);
+    const received = await sha256Hex(data);
+    if (received === entry.hash) return data;
+    // Versions up to 1.3.4 hashed text after decoding it, which differs for files that are not clean UTF-8.
+    if (isLikelyText(path) && await sha256Hex(new TextDecoder().decode(data)) === entry.hash) return this.adopt(path, entry, data, received);
+    if (lastSyncedHash && received === lastSyncedHash) throw new OutdatedIndexEntry(path);
+
+    // The file on Drive is not the one in the index: another device is uploading right now, or stopped halfway.
+    const indexed = await this.downloadIndexedRevision(entry);
+    const info = await this.drive.getFileInfo(entry.driveFileId);
+    if (indexed) {
+      if (info?.modifiedTime && Date.now() - Date.parse(info.modifiedTime) > HEAL_AFTER_MS) await this.putBack(path, entry, indexed);
+      return indexed;
+    }
+    if (info?.sha256Checksum === received) return this.adopt(path, entry, data, received);
+    throw new Error("The download was damaged on the way. The next sync will try again.");
+  }
+
+  private async downloadIndexedRevision(entry: RemoteFileMeta): Promise<ArrayBuffer | undefined> {
+    if (!entry.revision) return undefined;
+    try {
+      const data = await this.drive.downloadRevision(entry.driveFileId, entry.revision, entry.size);
+      return await sha256Hex(data) === entry.hash ? data : undefined;
+    } catch (error) {
+      if (googleErrorKind(error) === "missing" || googleErrorKind(error) === "access") return undefined;
+      throw error;
+    }
+  }
+
+  /** The file's real content becomes what the index says. */
+  private adopt(path: string, entry: RemoteFileMeta, data: ArrayBuffer, hash: string): ArrayBuffer {
+    this.getState().manifest.files[path] = { ...entry, hash, size: data.byteLength, updatedAt: Date.now() };
+    return data;
+  }
+
+  /** Makes the indexed version current again, before Drive forgets old versions. */
+  private async putBack(path: string, entry: RemoteFileMeta, data: ArrayBuffer): Promise<void> {
+    try {
+      const saved = await this.drive.updateContent(entry.driveFileId, data, mimeType(path, isLikelyText(path)), entry.hash);
+      this.getState().manifest.files[path] = { ...entry, revision: saved.headRevisionId, updatedAt: Date.now() };
+    } catch {
+      // Not urgent: this device has the right content, and the next one to notice tries again.
+    }
   }
 
   async delete(path: string): Promise<void> {
@@ -107,7 +170,8 @@ export class GoogleDriveProvider implements SyncProvider {
       ...remote,
       path: newPath,
       driveFileId: renamed.id,
-      revision: renamed.headRevisionId ?? remote.revision,
+      // Moving a file does not change its content. The newest revision may be another device's upload the index does not know yet.
+      revision: remote.revision ?? renamed.headRevisionId,
       updatedAt: Date.now(),
       deviceId: this.getDeviceId(),
       deviceName: this.getDeviceName(),
@@ -144,9 +208,4 @@ export function mimeType(path: string, isText: boolean): string {
   if (path.endsWith(".md")) return "text/markdown; charset=utf-8";
   if (path.endsWith(".json")) return "application/json; charset=utf-8";
   return "text/plain; charset=utf-8";
-}
-
-function isTextPath(path: string): boolean {
-  const ext = path.split(".").pop()?.toLowerCase() ?? "";
-  return ["md", "txt", "json", "yaml", "yml", "csv", "css", "js", "ts", "html", "xml", "svg", "canvas"].includes(ext);
 }

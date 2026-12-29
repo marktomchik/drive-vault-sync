@@ -15,11 +15,24 @@ async function load(settings, rest = {}) {
   return plugin;
 }
 
-test("import defaults: on, with tidy-up, newest copy only and a 6-hour full check", () => {
-  assert.equal(DEFAULT_SETTINGS.externalImportMode, "on");
-  assert.equal(DEFAULT_SETTINGS.externalTrashOriginals, true);
-  assert.equal(DEFAULT_SETTINGS.externalDedupe, true);
-  assert.equal(DEFAULT_SETTINGS.externalFullScanHours, 6);
+test("a new installation never imports, tidies up or trashes files in Google Drive by itself", async () => {
+  const plugin = Object.create(Plugin.prototype);
+  plugin.app = { vault: { configDir: ".obsidian" } };
+  plugin.manifest = { id: "drive-vault-sync" };
+  plugin.readVaultDataFile = async () => null;
+  await plugin.loadSettings();
+  for (const settings of [DEFAULT_SETTINGS, plugin.settings]) {
+    assert.equal(settings.externalImportMode, "off");
+    assert.equal(settings.externalTrashOriginals, false);
+    assert.equal(settings.externalDedupe, false);
+  }
+});
+
+test("an existing installation keeps the import settings it had, saved or not", async () => {
+  const implicit = (await load({ deviceName: "PC" })).settings;
+  assert.deepEqual([implicit.externalImportMode, implicit.externalTrashOriginals, implicit.externalDedupe], ["on", true, true]);
+  const saved = (await load({ externalImportMode: "off", externalImportMigrated130: true, externalTrashOriginals: false, externalDedupe: false })).settings;
+  assert.deepEqual([saved.externalImportMode, saved.externalTrashOriginals, saved.externalDedupe], ["off", false, false]);
 });
 
 test("settings of the removed plugin-delivery feature are dropped, everything else is kept", async () => {

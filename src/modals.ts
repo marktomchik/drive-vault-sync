@@ -777,7 +777,7 @@ export function chooseInitialSyncDirection(app: App): Promise<InitialSyncDirecti
       card.addEventListener("click", onPick);
     };
     choice("cloud-download", "Download from Google Drive", "Use this when the vault is already synced from another device. Files that already match the cloud stay as they are; only missing or different files are downloaded (different local versions are backed up first). You can keep files that exist only here.", () => finish("cloud-to-local"), true);
-    choice("cloud-upload", "Upload this vault", "Use this for your very first device. The cloud copy is replaced with this vault and other devices follow it.", () => finish("local-to-cloud"));
+    choice("cloud-upload", "Upload this vault", "Use this for your very first device, when Google Drive has no copy yet. An existing cloud copy is never replaced here.", () => finish("local-to-cloud"));
     new Setting(modal.contentEl).addButton((button) => button.setButtonText("Decide later").onClick(() => finish(null)));
   });
 }

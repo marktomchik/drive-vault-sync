@@ -1,6 +1,6 @@
 import { TFile, Vault } from "obsidian";
 import { LocalFileMeta } from "./types";
-import { byteSize, getExtension, ignoredPatternsFromSettings, isIgnored, isLikelyText, sha256Hex } from "./utils";
+import { contentFor, getExtension, ignoredPatternsFromSettings, isIgnored, isLikelyText, sha256Hex } from "./utils";
 
 const DEFAULT_SCAN_CONCURRENCY = 6;
 
@@ -35,11 +35,12 @@ export class LocalVaultScanner {
     return result;
   }
 
+  /** Text only when it holds exactly the bytes on disk; otherwise the bytes themselves. */
   async read(path: string, forceBinary = false): Promise<string | ArrayBuffer> {
     const file = this.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile)) throw new Error(`Local file not found: ${path}`);
-    if (!forceBinary && isLikelyText(path)) return this.vault.read(file);
-    return this.vault.readBinary(file);
+    const bytes = await this.vault.readBinary(file);
+    return forceBinary ? bytes : contentFor(path, bytes);
   }
 
   async readText(path: string): Promise<string> {
@@ -50,23 +51,26 @@ export class LocalVaultScanner {
 
   private async scanFile(file: TFile, cached?: ScanCacheEntry): Promise<LocalFileMeta> {
     const isText = isLikelyText(file.path);
-    if (cached && cached.mtime === file.stat.mtime && cached.size === file.stat.size) {
+    // Taken before reading: if the file is saved meanwhile, the next scan sees another time and reads it again.
+    const { mtime } = file.stat;
+    if (cached && cached.mtime === mtime && cached.size === file.stat.size) {
       return {
         path: file.path,
         hash: cached.hash,
         size: cached.size,
         extension: getExtension(file.path),
-        mtime: file.stat.mtime,
+        mtime,
         isText
       };
     }
-    const content = isText ? await this.vault.read(file) : await this.vault.readBinary(file);
+    // Always the raw bytes: reading as text can silently change what is not valid UTF-8.
+    const content = await this.vault.readBinary(file);
     return {
       path: file.path,
       hash: await sha256Hex(content),
-      size: byteSize(content),
+      size: content.byteLength,
       extension: getExtension(file.path),
-      mtime: file.stat.mtime,
+      mtime,
       isText
     };
   }

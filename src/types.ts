@@ -89,6 +89,8 @@ export type SyncIndexEntry = {
   baseSnapshot?: string;
   baseSnapshotHash?: string;
   deleted?: boolean;
+  /** Left out of the sync on this device: its absence here says nothing about the cloud copy. */
+  excluded?: boolean;
 };
 
 export type SyncRecord = {
@@ -97,6 +99,8 @@ export type SyncRecord = {
   lastKnownRemoteHash: string | null;
   lastKnownLocalHash: string | null;
   lastSyncTime: number;
+  /** `updatedAt` of the index entry last synced; after a deletion, of the version that was deleted. */
+  remoteUpdatedAt?: number;
   lastRemoteModified: number | null;
   lastLocalModified: number | null;
   /** Byte size of the file as of lastLocalModified — paired with it to validate the scan cache. */
@@ -234,6 +238,27 @@ export type SyncFailureEntry = {
   count: number;
 };
 
+/** Which cloud copy this vault belongs to; without it a sync could mix two different vaults. */
+export type CloudLink = {
+  vaultId: string;
+  linkedAt: number;
+};
+
+/**
+ * A change to a local note that was about to be written. If Obsidian is closed in the middle, the half-written
+ * file must not be mistaken for the user's own edit.
+ */
+export type PendingWrite = {
+  /** Hash before the write; null when the file did not exist. */
+  from: string | null;
+  /** Hash of the complete new content. */
+  to: string;
+  /** Hash of the cloud version the new content already includes. */
+  remote: string;
+  /** The complete text, for combined versions that exist nowhere else. */
+  content?: string;
+};
+
 export type PluginData = {
   auth?: StoredAuth;
   index?: Record<string, SyncIndexEntry>;
@@ -254,6 +279,8 @@ export type PluginData = {
   lastExternalFullScanAt?: number;
   externalAdopted?: Record<string, ExternalAdoptedEntry>;
   syncFailures?: SyncFailureEntry[];
+  cloudLink?: CloudLink;
+  pendingWrites?: Record<string, PendingWrite>;
 };
 
 /** Remembers a Drive file the import has already dealt with, keyed by its Drive id. */
@@ -284,6 +311,19 @@ export type RemoteState = {
   filesFolderId: string;
   manifestFileId?: string;
   manifest: RemoteManifest;
+  /** The index as it was read, to tell this device's changes from those of others when saving. */
+  loaded?: RemoteManifest;
+  /** Drive revision of the index that `loaded` came from. */
+  manifestRevision?: string;
+  /** Superseded backups; moved to the trash once the index no longer mentions them. */
+  trashAfterSave?: string[];
+};
+
+export type ManifestSaveResult = {
+  /** Paths another device changed at the same time; its version is in the index and ours still has to be compared with it. */
+  contested: string[];
+  /** Another device saved the index while this one was working. */
+  changedByOthers: boolean;
 };
 
 export type RemoteCleanupCandidate = {
@@ -402,10 +442,10 @@ export const DEFAULT_SETTINGS: DriveVaultSyncSettings = {
   backupMode: "timed",
   backupIntervalMinutes: 30,
   maxBackups: 10,
-  externalImportMode: "on",
+  externalImportMode: "off",
   externalMaxFileSizeMB: 20,
-  externalTrashOriginals: true,
+  externalTrashOriginals: false,
   externalFullScanHours: 6,
   recentFirstDays: 14,
-  externalDedupe: true
+  externalDedupe: false
 };

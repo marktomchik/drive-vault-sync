@@ -380,6 +380,13 @@ export class GoogleAuth {
     return this.auth.access_token;
   }
 
+  /** Asks Google for a new access token even though the current one has not expired yet (Google rejected it). */
+  async renewAccessToken(): Promise<string> {
+    await this.refresh();
+    if (!this.auth?.access_token) throw new Error("Google Drive is not connected.");
+    return this.auth.access_token;
+  }
+
   async disconnect() {
     this.auth = undefined;
     await this.savePluginData({ auth: undefined });

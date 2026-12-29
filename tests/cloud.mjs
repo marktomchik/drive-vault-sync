@@ -19,14 +19,16 @@ const dialogs = `
   }
   export function showConflictNotice() {}
 `;
-const { SyncEngine, GoogleDriveProvider, LocalVaultScanner, OfflineSyncQueue, GoogleDriveClient, RequestQueue } = await loadSource({
+/** The classes a device runs on; an earlier release can be loaded from another folder. */
+export const loadRelease = (root) => loadSource({
   sync: ["SyncEngine"],
   provider: ["GoogleDriveProvider"],
   scanner: ["LocalVaultScanner"],
   offlineQueue: ["OfflineSyncQueue"],
   drive: ["GoogleDriveClient"],
   queue: ["RequestQueue"]
-}, dialogs);
+}, dialogs, root);
+const current = await loadRelease();
 
 // Retries wait for real seconds otherwise.
 globalThis.window = new Proxy(globalThis, {
@@ -190,6 +192,7 @@ function readMultipart(body) {
 
 /** One device: a vault that behaves like Obsidian's, and the plugin's saved state. */
 export function device(cloud, name, initial = {}, options = {}) {
+  const { SyncEngine, GoogleDriveProvider, LocalVaultScanner, OfflineSyncQueue, GoogleDriveClient, RequestQueue } = options.release ?? current;
   const files = new Map();
   const folders = new Map();
   const same = (a, b) => a === b || (options.caseInsensitive === true && a.toLowerCase() === b.toLowerCase());
@@ -213,7 +216,10 @@ export function device(cloud, name, initial = {}, options = {}) {
     parts.forEach((_, index) => { const folder = parts.slice(0, index + 1).join("/"); if (!folders.has(folder)) addFolder(folder); });
     store(path, content);
   };
-  for (const [path, content] of Object.entries(initial)) put(path, content);
+  for (const [path, content] of Object.entries(initial)) {
+    put(path, content);
+    if (options.times?.has(path)) files.get(path).file.stat.mtime = options.times.get(path);
+  }
   const hidden = (path) => path.split("/").some((part) => part.startsWith("."));
   const create = async (path, content) => {
     if (find(files, path) !== undefined) throw new Error("File already exists.");
@@ -300,6 +306,8 @@ export function device(cloud, name, initial = {}, options = {}) {
   });
   return {
     name, state, engine, drive, vault, put,
+    /** The same vault and the same saved state after installing another version. */
+    install: (release) => device(cloud, name, Object.fromEntries([...files].map(([path, entry]) => [path, entry.content])), { ...options, release, state: { ...state }, times: new Map([...files].map(([path, entry]) => [path, entry.file.stat.mtime])) }),
     remove: (path) => files.delete(path),
     rename: (from, to) => { const { content } = files.get(from); files.delete(from); put(to, content); },
     get: (path) => (files.has(path) ? toText(files.get(path).content) : undefined),
@@ -340,7 +348,7 @@ export function backupsHold(cloud, item, text) {
   return inCloud || item.state.hiddenWrites.some((path) => item.get(path) === text);
 }
 function isUnder(cloud, file, folderName) {
-  for (let current = file; current; current = cloud.files.get(current.parents[0])) if (current.name === folderName) return true;
+  for (let current = file; current; current = cloud.files.get(current.parents[0])) if (current.name.includes(folderName)) return true;
   return false;
 }
 export const notices = shim.notices;
