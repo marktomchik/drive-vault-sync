@@ -1,8 +1,12 @@
 export const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+/** Needed to see files that other apps put into the vault folder; only the browser sign-in can request it. */
+export const FULL_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive";
 
 export type DriveVaultSyncSettings = {
   clientId: string;
   clientSecret: string;
+  desktopClientId: string;
+  desktopClientSecret: string;
   deviceName: string;
   conflictPolicy: ConflictPolicy;
   remoteFolderName: string;
@@ -21,7 +25,19 @@ export type DriveVaultSyncSettings = {
   backupMode: BackupMode;
   backupIntervalMinutes: number;
   maxBackups: number;
+  externalImportMode: ExternalImportMode;
+  externalMaxFileSizeMB: number;
+  externalTrashOriginals: boolean;
+  externalFullScanHours: number;
+  recentFirstDays: number;
+  externalDedupe: boolean;
+  /** Set once 1.3.0 has turned the import on for existing installs, so a later "Off" is respected. */
+  externalImportMigrated130?: boolean;
+  /** The phone hint about limited access is shown only once per device. */
+  externalBlindHintShown?: boolean;
 };
+
+export type ExternalImportMode = "on" | "off";
 
 export type StoredAuth = {
   access_token: string;
@@ -29,6 +45,9 @@ export type StoredAuth = {
   expires_at: number;
   scope?: string;
   token_type?: string;
+  /** OAuth client that issued the tokens: a refresh only works with the same client. */
+  client_id?: string;
+  client_secret?: string;
 };
 
 export type ConflictPolicy = "keep-both" | "prefer-local" | "prefer-remote";
@@ -229,7 +248,22 @@ export type PluginData = {
   lastRemoteCommandId?: string;
   /** Cheap change marker of the remote index file (Drive `version`), used by cloud watch. */
   lastRemoteManifestVersion?: string;
+  /** Start of the last successful "changed since" check for files added by other apps. */
+  lastExternalScanAt?: number;
+  /** Start of the last complete listing of the vault folder. */
+  lastExternalFullScanAt?: number;
+  externalAdopted?: Record<string, ExternalAdoptedEntry>;
   syncFailures?: SyncFailureEntry[];
+};
+
+/** Remembers a Drive file the import has already dealt with, keyed by its Drive id. */
+export type ExternalAdoptedEntry = {
+  path: string;
+  at: number;
+  /** Revision that was imported; a newer revision is imported again. */
+  revision?: string;
+  /** Created by this plugin while importing, so never an import candidate itself. */
+  own?: boolean;
 };
 
 export type StoredPluginData = PluginData & {
@@ -348,6 +382,8 @@ export function defaultIgnoredPaths(configDir: string, pluginDir?: string): stri
 export const DEFAULT_SETTINGS: DriveVaultSyncSettings = {
   clientId: "",
   clientSecret: "",
+  desktopClientId: "",
+  desktopClientSecret: "",
   deviceName: "",
   conflictPolicy: "keep-both",
   remoteFolderName: "ObsidianGoogleDriveSync",
@@ -365,5 +401,11 @@ export const DEFAULT_SETTINGS: DriveVaultSyncSettings = {
   backupEnabled: true,
   backupMode: "timed",
   backupIntervalMinutes: 30,
-  maxBackups: 10
+  maxBackups: 10,
+  externalImportMode: "on",
+  externalMaxFileSizeMB: 20,
+  externalTrashOriginals: true,
+  externalFullScanHours: 6,
+  recentFirstDays: 14,
+  externalDedupe: true
 };

@@ -40,10 +40,31 @@ export class Modal {
   close() {}
 }
 
-export class Setting {}
-export function setIcon() {}
-export async function requestUrl() {
-  throw new Error("Network is not available in tests");
+/** Settings rows are not rendered in tests; every call just returns the row. */
+export class Setting {
+  constructor() {
+    return new Proxy(this, { get: (_target, key) => (key === "then" ? undefined : () => new Setting()) });
+  }
 }
 
-export const Platform = { isMobile: false, isPhone: false };
+export class Plugin {
+  constructor(app) {
+    this.app = app;
+  }
+}
+
+export class PluginSettingTab {}
+export const moment = Object.assign(() => ({ format: () => "" }), { locale: () => "en" });
+export function setIcon() {}
+
+/** Tests that need Google replace `network.request`; everything else stays offline. */
+export const network = {
+  request: async () => {
+    throw new Error("Network is not available in tests");
+  }
+};
+export async function requestUrl(options) {
+  return network.request(options);
+}
+
+export const Platform = { isMobile: false, isPhone: false, isDesktopApp: true };

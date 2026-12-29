@@ -1,10 +1,13 @@
-import { Notice, Plugin, RequestUrlParam, RequestUrlResponse } from "obsidian";
+import type { Server } from "http";
+import { Notice, Platform, Plugin, RequestUrlParam, RequestUrlResponse } from "obsidian";
 import { formatRequestError, isDnsResolutionError, requestGoogleUrl } from "./googleRequest";
-import { DRIVE_SCOPE, PluginData, StoredAuth } from "./types";
+import { DRIVE_SCOPE, FULL_DRIVE_SCOPE, PluginData, StoredAuth } from "./types";
 import { sleep } from "./utils";
 
 const DEVICE_ENDPOINT = "https://oauth2.googleapis.com/device/code";
 const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
+const AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
+const BROWSER_SIGN_IN_TIMEOUT_MS = 5 * 60 * 1000;
 const DRIVE_ABOUT_ENDPOINT = "https://www.googleapis.com/drive/v3/about?fields=user";
 const GOOGLE_ACCOUNTS_ENDPOINT = "https://accounts.google.com/.well-known/openid-configuration";
 
@@ -152,6 +155,55 @@ export async function runGoogleNetworkDiagnostics(clientId: string, clientSecret
   return results;
 }
 
+/** Handle of a running browser sign-in. */
+export type BrowserFlowSession = {
+  authUrl: string;
+  cancel: () => void;
+  done: Promise<StoredAuth>;
+};
+
+type NodeHttp = { createServer(): Server };
+
+export function hasFullDriveScope(auth?: StoredAuth): boolean {
+  return (auth?.scope ?? "").split(/\s+/).includes(FULL_DRIVE_SCOPE);
+}
+
+/** Browser sign-in needs a local web server for Google's redirect, so it exists only on desktop. */
+export function canUseBrowserFlow(): boolean {
+  return Platform.isDesktopApp && nodeHttp() !== undefined;
+}
+
+function nodeHttp(): NodeHttp | undefined {
+  try {
+    const nodeRequire = (window as unknown as { require?: (id: string) => unknown }).require;
+    return nodeRequire ? (nodeRequire("http") as NodeHttp) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function base64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function randomBase64Url(byteCount: number): string {
+  return base64Url(crypto.getRandomValues(new Uint8Array(byteCount)));
+}
+
+async function pkceChallenge(verifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  return base64Url(new Uint8Array(digest));
+}
+
+const SIGNED_IN_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Drive Vault Sync</title></head>
+<body style="font-family:system-ui,sans-serif;text-align:center;padding:48px">
+<h2>Signed in</h2><p>You can close this tab and return to Obsidian.</p></body></html>`;
+const SIGN_IN_FAILED_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Drive Vault Sync</title></head>
+<body style="font-family:system-ui,sans-serif;text-align:center;padding:48px">
+<h2>Sign-in did not finish</h2><p>Return to Obsidian and try again.</p></body></html>`;
+
 const FATAL_TOKEN_ERRORS = new Set(["invalid_grant", "invalid_client", "unauthorized_client", "invalid_scope"]);
 const REFRESH_ATTEMPTS = 3;
 const REFRESH_RETRY_DELAY_MS = 2000;
@@ -164,6 +216,8 @@ export class GoogleAuth {
     private plugin: Plugin,
     private getClientId: () => string,
     private getClientSecret: () => string,
+    private getDesktopClientId: () => string,
+    private getDesktopClientSecret: () => string,
     private savePluginData: (data: Partial<PluginData>) => Promise<void>,
     private markDisconnected: () => Promise<void>
   ) {}
@@ -199,6 +253,123 @@ export class GoogleAuth {
       },
       done
     };
+  }
+
+  /**
+   * Signs in through the system browser with a "Desktop app" OAuth client: a one-time local web
+   * server receives Google's redirect, and PKCE plus `state` tie the answer to this request.
+   */
+  async startBrowserFlow(): Promise<BrowserFlowSession> {
+    const clientId = this.getDesktopClientId().trim();
+    const clientSecret = this.getDesktopClientSecret().trim();
+    if (!clientId || !clientSecret) throw new Error("Add the Desktop app client ID and secret in the Drive Vault Sync settings first.");
+    const http = nodeHttp();
+    if (!Platform.isDesktopApp || !http) throw new Error("Browser sign-in works only in the desktop app. On a phone, use “Sign in on another device”.");
+    const verifier = randomBase64Url(48);
+    const challenge = await pkceChallenge(verifier);
+    const state = randomBase64Url(24);
+    const server = http.createServer();
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const address = server.address();
+    const redirectUri = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+
+    let settled = false;
+    let fail: (error: Error) => void = () => {};
+    const closeServer = () => {
+      try {
+        server.close();
+      } catch {
+        // Already closed.
+      }
+    };
+    const done = new Promise<StoredAuth>((resolve, reject) => {
+      fail = (error) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeout);
+        closeServer();
+        reject(error);
+      };
+      const timeout = window.setTimeout(() => fail(new Error("Google sign-in timed out. Try again.")), BROWSER_SIGN_IN_TIMEOUT_MS);
+      server.on("request", (request, response) => {
+        const url = new URL(request.url ?? "/", redirectUri);
+        if (url.pathname !== "/") {
+          response.writeHead(404);
+          response.end();
+          return;
+        }
+        const code = url.searchParams.get("code");
+        const error = url.searchParams.get("error");
+        const ok = !error && code && url.searchParams.get("state") === state;
+        response.writeHead(ok ? 200 : 400, { "Content-Type": "text/html; charset=utf-8" });
+        response.end(ok ? SIGNED_IN_PAGE : SIGN_IN_FAILED_PAGE);
+        if (settled) return;
+        if (error === "access_denied") return fail(new Error("Google authorization was denied."));
+        if (!ok || !code) return fail(new Error(error ? `Google sign-in failed: ${error}` : "Google sign-in returned an unexpected answer."));
+        settled = true;
+        window.clearTimeout(timeout);
+        closeServer();
+        this.exchangeAuthorizationCode(code, verifier, redirectUri, clientId, clientSecret).then(resolve, reject);
+      });
+    });
+    const query = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      response_type: "code",
+      scope: FULL_DRIVE_SCOPE,
+      access_type: "offline",
+      prompt: "consent",
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state
+    });
+    return {
+      authUrl: `${AUTH_ENDPOINT}?${query.toString()}`,
+      cancel: () => fail(new Error("Google authorization cancelled.")),
+      done
+    };
+  }
+
+  private async exchangeAuthorizationCode(
+    code: string,
+    verifier: string,
+    redirectUri: string,
+    clientId: string,
+    clientSecret: string
+  ): Promise<StoredAuth> {
+    const response = await this.requestGoogle({
+      url: TOKEN_ENDPOINT,
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        code,
+        client_id: clientId,
+        client_secret: clientSecret,
+        redirect_uri: redirectUri,
+        grant_type: "authorization_code",
+        code_verifier: verifier
+      }).toString(),
+      throw: false
+    }, "oauth2.googleapis.com");
+    const body = (response.json ?? {}) as TokenResponse;
+    if (response.status < 200 || response.status >= 300 || !body.access_token) {
+      throw new Error(this.formatTokenError(body, response.status));
+    }
+    const auth: StoredAuth = {
+      access_token: body.access_token,
+      refresh_token: body.refresh_token,
+      expires_at: Date.now() + Math.max(0, body.expires_in ?? 3600) * 1000,
+      scope: body.scope,
+      token_type: body.token_type,
+      client_id: clientId,
+      client_secret: clientSecret
+    };
+    this.auth = auth;
+    await this.savePluginData({ auth });
+    return auth;
   }
 
   async getValidAccessToken(): Promise<string> {
@@ -262,7 +433,9 @@ export class GoogleAuth {
           refresh_token: body.refresh_token,
           expires_at: Date.now() + Math.max(0, body.expires_in ?? 3600) * 1000,
           scope: body.scope,
-          token_type: body.token_type
+          token_type: body.token_type,
+          client_id: clientId,
+          client_secret: clientSecret
         };
         this.auth = auth;
         await this.savePluginData({ auth });
@@ -294,8 +467,9 @@ export class GoogleAuth {
       await this.markDisconnected();
       throw new Error("Google session expired. Please reconnect.");
     }
-    const clientId = this.requireClientId();
-    const clientSecret = this.requireClientSecret();
+    // Tokens are refreshed with the client that issued them; older sign-ins did not store it.
+    const clientId = this.auth.client_id?.trim() || this.requireClientId();
+    const clientSecret = this.auth.client_secret?.trim() || this.requireClientSecret();
     let lastError = "Google token refresh failed.";
     for (let attempt = 0; attempt < REFRESH_ATTEMPTS; attempt++) {
       if (attempt > 0) await sleep(REFRESH_RETRY_DELAY_MS * attempt);

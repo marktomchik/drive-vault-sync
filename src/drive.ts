@@ -6,25 +6,26 @@ import { encodeQuery } from "./utils";
 
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
 const UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
-const FOLDER_MIME = "application/vnd.google-apps.folder";
+export const FOLDER_MIME = "application/vnd.google-apps.folder";
 const MANIFEST_NAME = ".obsidian-sync-manifest.json";
 const SNAPSHOTS_FOLDER_NAME = ".obsidian-sync-snapshots";
 const BACKUPS_FOLDER_NAME = ".obsidian-sync-backups";
 const MANUAL_BACKUPS_FOLDER_NAME = ".obsidian-sync-manual-backups";
 const MAX_SNAPSHOTS = 10;
 
-type DriveFile = {
+export type DriveFile = {
   id: string;
   name: string;
   mimeType?: string;
   parents?: string[];
+  createdTime?: string;
   modifiedTime?: string;
   size?: string;
   headRevisionId?: string;
   version?: string;
 };
 
-type DriveList = {
+export type DriveList = {
   files?: DriveFile[];
   nextPageToken?: string;
 };
@@ -41,6 +42,7 @@ export type DriveVaultFile = {
 
 export class GoogleDriveClient {
   private rootFolderCache?: { name: string; id: string };
+  private filesFolderCache?: { rootId: string; id: string };
 
   constructor(private auth: GoogleAuth, private queue: RequestQueue) {}
 
@@ -82,6 +84,74 @@ export class GoogleDriveClient {
     const id = await this.ensureFolder(folderName);
     this.rootFolderCache = { name: folderName, id };
     return id;
+  }
+
+  /** Ids of the plugin's folder and its `files` subfolder, cached for the frequent cloud watch poll. */
+  async getVaultFolderIds(folderName: string): Promise<{ rootFolderId: string; filesFolderId: string }> {
+    const rootFolderId = await this.cachedRootFolderId(folderName);
+    if (this.filesFolderCache?.rootId !== rootFolderId) {
+      this.filesFolderCache = { rootId: rootFolderId, id: await this.ensureFolder("files", rootFolderId) };
+    }
+    return { rootFolderId, filesFolderId: this.filesFolderCache.id };
+  }
+
+  /** Files changed anywhere in the user's Drive since `since` (ISO time), newest first. */
+  async listFilesChangedSince(since: string, limit = 2000): Promise<DriveFile[]> {
+    const files: DriveFile[] = [];
+    let pageToken: string | undefined;
+    do {
+      const query = encodeQuery({
+        q: `modifiedTime > '${escapeDriveQuery(since)}' and trashed = false and mimeType != '${FOLDER_MIME}'`,
+        fields: "nextPageToken,files(id,name,mimeType,parents,createdTime,modifiedTime,size,headRevisionId)",
+        orderBy: "modifiedTime desc",
+        pageSize: 200,
+        pageToken
+      });
+      const result = await this.requestJson<DriveList>(`${DRIVE_API}/files?${query}`, "GET");
+      files.push(...(result.files ?? []));
+      pageToken = result.nextPageToken;
+    } while (pageToken && files.length < limit);
+    return files;
+  }
+
+  async getParentsInfo(fileId: string): Promise<DriveFile> {
+    const query = encodeQuery({ fields: "id,name,parents" });
+    return this.requestJson<DriveFile>(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?${query}`, "GET");
+  }
+
+  /** True when the file no longer exists or is in the Drive trash. */
+  async isGone(fileId: string): Promise<boolean> {
+    try {
+      const file = await this.requestJson<{ trashed?: boolean } | undefined>(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=id,trashed`, "GET");
+      return !file || file.trashed === true;
+    } catch (error) {
+      return (error as { status?: number } | undefined)?.status === 404;
+    }
+  }
+
+  /** Files directly inside one vault folder (`folderPath` is relative to the `files` folder). */
+  async listFolderFiles(folderPath: string, filesFolderId: string): Promise<DriveFile[]> {
+    const folderId = await this.ensureFolderPath(folderPath ? folderPath.split("/") : [], filesFolderId);
+    const files: DriveFile[] = [];
+    let pageToken: string | undefined;
+    do {
+      const query = encodeQuery({
+        q: `'${escapeDriveQuery(folderId)}' in parents and trashed = false`,
+        fields: "nextPageToken,files(id,name,mimeType,modifiedTime)",
+        pageSize: 1000,
+        pageToken
+      });
+      const result = await this.requestJson<DriveList>(`${DRIVE_API}/files?${query}`, "GET");
+      files.push(...(result.files ?? []));
+      pageToken = result.nextPageToken;
+    } while (pageToken);
+    return files;
+  }
+
+  /** Always creates a new Drive file, even if one with the same name is already in the folder. */
+  async createVaultFile(path: string, content: string | ArrayBuffer, mimeType: string, filesFolderId: string): Promise<DriveFile> {
+    const folderId = await this.ensureFolderPath(path.split("/").slice(0, -1), filesFolderId);
+    return this.createFile(path.split("/").pop() || path, folderId, content, mimeType);
   }
 
   async loadRemoteManifest(folderName: string): Promise<RemoteManifest | undefined> {
@@ -322,7 +392,9 @@ export class GoogleDriveClient {
     parentId: string | undefined,
     name: string,
     mimeType?: string,
-    fields = "files(id,name,mimeType,modifiedTime,size,headRevisionId)"
+    fields = "files(id,name,mimeType,modifiedTime,size,headRevisionId)",
+    // With several same-named items every device must pick the same one: the first folder, the newest file.
+    orderBy = mimeType === FOLDER_MIME ? "createdTime" : "modifiedTime desc"
   ): Promise<DriveFile | undefined> {
     const clauses = [`name = '${escapeDriveQuery(name)}'`, "trashed = false"];
     if (parentId) clauses.push(`'${parentId}' in parents`);
@@ -330,6 +402,7 @@ export class GoogleDriveClient {
     const query = encodeQuery({
       q: clauses.join(" and "),
       fields,
+      orderBy,
       pageSize: 1
     });
     const result = await this.requestJson<DriveList>(`${DRIVE_API}/files?${query}`, "GET");
@@ -411,7 +484,7 @@ export class GoogleDriveClient {
     });
   }
 
-  private async updateContent(fileId: string, content: string | ArrayBuffer, mimeType: string): Promise<DriveFile> {
+  async updateContent(fileId: string, content: string | ArrayBuffer, mimeType: string): Promise<DriveFile> {
     const token = await this.auth.getValidAccessToken();
     return this.queue.run(async () => {
       const response = await requestGoogleUrl({

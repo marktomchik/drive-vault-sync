@@ -1,10 +1,21 @@
 import { Notice, Platform, Plugin, TAbstractFile, TFile, moment, normalizePath, setIcon } from "obsidian";
-import { GoogleAuth } from "./auth";
+import { GoogleAuth, canUseBrowserFlow, hasFullDriveScope } from "./auth";
 import { decodeTransferPayload } from "./authTransfer";
 import { GoogleDriveClient } from "./drive";
 import {
+  EXTERNAL_IMPORT_LIMIT,
+  ExternalPathResolver,
+  alreadyAdopted,
+  countSkipReasons,
+  externalScanSince,
+  findChangedExternalFiles,
+  planExternalImport
+} from "./externalImport";
+import {
   AuthExportModal,
+  BrowserFlowModal,
   DeviceFlowModal,
+  ExternalPreviewModal,
   SyncFailuresModal,
   SyncLogModal,
   SyncProgressModal,
@@ -50,6 +61,8 @@ const RESUME_CHECK_MIN_INTERVAL_MS = 15000;
 const OWN_WRITE_GRACE_MS = 5000;
 /** Notes skipped because the user was typing in them are retried once typing has paused this long. */
 const DEFERRED_RETRY_MS = EDIT_QUIET_MS + 3000;
+/** Files added by other apps don't touch the cloud index, so cloud watch looks for them separately. */
+const EXTERNAL_POLL_INTERVAL_MS = 60000;
 /** Folder name used by earlier releases; settings and sign-in are imported from it once. */
 const LEGACY_PLUGIN_ID = "google-drive-vault-sync";
 
@@ -69,6 +82,13 @@ export default class DriveVaultSyncPlugin extends Plugin {
   /** Called on every status/progress change (the settings tab refreshes its status card). */
   onStatusChange?: () => void;
 
+  /** More external files than the limit are waiting for the user's review. */
+  externalImportHeld = false;
+
+  private externalLargeImportApproved = false;
+  private externalBlindNotified = false;
+  private externalPollResolver?: ExternalPathResolver;
+  private lastExternalPollAt = 0;
   private statusBarEl?: HTMLElement;
   private mobileProgressNotice?: Notice;
   private lastResumeCheckAt = 0;
@@ -110,6 +130,8 @@ export default class DriveVaultSyncPlugin extends Plugin {
       this,
       () => this.settings.clientId,
       () => this.settings.clientSecret,
+      () => this.settings.desktopClientId,
+      () => this.settings.desktopClientSecret,
       (data) => this.savePluginData(data),
       () => this.markDisconnected()
     );
@@ -153,7 +175,30 @@ export default class DriveVaultSyncPlugin extends Plugin {
       getMaxBackups: () => this.settings.maxBackups,
       appendLog: (message, details) => this.appendSyncLog(message, details),
       persistFailures: (failures, attemptedPaths, operation) => this.recordSyncFailures(failures, attemptedPaths, operation),
-      onProgress: (state) => this.handleProgressUpdate(state)
+      onProgress: (state) => this.handleProgressUpdate(state),
+      getRecentFirstDays: () => {
+        const days = Number(this.settings.recentFirstDays);
+        return Number.isFinite(days) && days >= 0 ? days : DEFAULT_SETTINGS.recentFirstDays;
+      },
+      getExternalImportMode: () => this.settings.externalImportMode,
+      canSeeExternalFiles: () => this.hasFullDriveAccess(),
+      onExternalBlind: () => this.handleExternalBlind(),
+      isIgnoredPath: (path) => this.isIgnoredBySettings(path),
+      getExternalMaxBytes: () => this.externalMaxBytes(),
+      getExternalTrashOriginals: () => this.settings.externalTrashOriginals !== false,
+      getExternalDedupe: () => this.settings.externalDedupe !== false,
+      getExternalScanAt: () => this.pluginData.lastExternalScanAt,
+      setExternalScanAt: (lastExternalScanAt) => this.savePluginData({ lastExternalScanAt }),
+      shouldFullScanExternal: (manual) => this.shouldFullScanExternal(manual),
+      setExternalFullScanAt: (lastExternalFullScanAt) => this.savePluginData({ lastExternalFullScanAt }),
+      getExternalAdopted: () => this.pluginData.externalAdopted ?? {},
+      addExternalAdopted: (entries) => this.savePluginData({ externalAdopted: { ...(this.pluginData.externalAdopted ?? {}), ...entries } }),
+      consumeExternalLargeImportApproval: () => {
+        const approved = this.externalLargeImportApproved;
+        this.externalLargeImportApproved = false;
+        return approved;
+      },
+      onExternalHeld: (count) => this.handleExternalHeld(count)
     });
     await this.appendSyncLog("plugin-loaded", {
       version: this.manifest.version,
@@ -294,6 +339,14 @@ export default class DriveVaultSyncPlugin extends Plugin {
     for (const entry of required) {
       if (!lines.includes(entry)) settings.ignoredPaths = `${settings.ignoredPaths.trim()}\n${entry}`.trim();
     }
+    // Settings of a feature removed in 1.3.0.
+    for (const key of ["pluginStagingFolder", "stagedPluginIds", "autoInstallStagedPlugins"]) {
+      delete (settings as unknown as Record<string, unknown>)[key];
+    }
+    if (!settings.externalImportMigrated130) {
+      settings.externalImportMode = "on";
+      settings.externalImportMigrated130 = true;
+    }
     this.settings = settings;
   }
 
@@ -320,6 +373,9 @@ export default class DriveVaultSyncPlugin extends Plugin {
       lastRemoteUpdatedAt: data?.lastRemoteUpdatedAt,
       lastRemoteCommandId: data?.lastRemoteCommandId,
       lastRemoteManifestVersion: data?.lastRemoteManifestVersion,
+      lastExternalScanAt: data?.lastExternalScanAt,
+      lastExternalFullScanAt: data?.lastExternalFullScanAt,
+      externalAdopted: data?.externalAdopted,
       syncFailures: data?.syncFailures ?? []
     };
     if (this.importedFromLegacy) await this.savePluginData({});
@@ -393,17 +449,34 @@ export default class DriveVaultSyncPlugin extends Plugin {
   // -------------------------------------------------------------------------
 
   async connectGoogleDrive() {
-    const session = await this.auth.startDeviceFlow();
-    const verificationUrl = session.device.verification_url_complete ?? session.device.verification_uri_complete;
-    if (verificationUrl) window.open(verificationUrl, "_blank");
-    new DeviceFlowModal(this.app, session, () => undefined).open();
-    await session.done;
+    if (this.canConnectWithFullAccess()) {
+      const session = await this.auth.startBrowserFlow();
+      window.open(session.authUrl, "_blank");
+      new BrowserFlowModal(this.app, session).open();
+      await session.done;
+    } else {
+      const session = await this.auth.startDeviceFlow();
+      const verificationUrl = session.device.verification_url_complete ?? session.device.verification_uri_complete;
+      if (verificationUrl) window.open(verificationUrl, "_blank");
+      new DeviceFlowModal(this.app, session, () => undefined).open();
+      await session.done;
+    }
+    await this.appendSyncLog("google-connected", { fullDriveAccess: this.hasFullDriveAccess() });
     await this.drive.test();
     await this.refreshAccountLabel();
     await this.setSyncStatus({ state: "idle" });
     new Notice(`Google Drive connected${this.accountLabel ? ` as ${this.accountLabel}` : ""}.`);
     this.onConnectionChange?.();
     await this.promptForInitialSyncIfNeeded();
+  }
+
+  /** Browser sign-in is used whenever a "Desktop app" client is configured on a computer. */
+  canConnectWithFullAccess(): boolean {
+    return canUseBrowserFlow() && !!this.settings.desktopClientId.trim() && !!this.settings.desktopClientSecret.trim();
+  }
+
+  hasFullDriveAccess(): boolean {
+    return hasFullDriveScope(this.getStoredAuth());
   }
 
   async disconnectGoogleDrive() {
@@ -430,7 +503,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
     new AuthExportModal(this.app, auth).open();
   }
 
-  private async handleAuthImport(rawPayload: string) {
+  async handleAuthImport(rawPayload: string) {
     let payload;
     try {
       payload = decodeTransferPayload(rawPayload);
@@ -460,6 +533,113 @@ export default class DriveVaultSyncPlugin extends Plugin {
     if (!this.getStoredAuth()) return;
     this.accountLabel = await this.auth.getAccountLabel();
     this.requestStatusRefresh();
+  }
+
+  // -------------------------------------------------------------------------
+  // Files added by other apps
+  // -------------------------------------------------------------------------
+
+  private isIgnoredBySettings(path: string): boolean {
+    return isIgnored(path, ignoredPatternsFromSettings(this.settings.ignoredPaths));
+  }
+
+  private externalMaxBytes(): number {
+    return Math.max(1, Number(this.settings.externalMaxFileSizeMB) || DEFAULT_SETTINGS.externalMaxFileSizeMB) * 1024 * 1024;
+  }
+
+  private shouldFullScanExternal(manual: boolean): boolean {
+    const last = this.pluginData.lastExternalFullScanAt;
+    const hours = Math.max(1, Number(this.settings.externalFullScanHours) || DEFAULT_SETTINGS.externalFullScanHours);
+    return manual || !last || Date.now() - last >= hours * 60 * 60 * 1000;
+  }
+
+  /** The import is on, but this sign-in cannot see other apps' files: say so once. */
+  private handleExternalBlind() {
+    const desktop = canUseBrowserFlow();
+    if (this.externalBlindNotified || (!desktop && this.settings.externalBlindHintShown)) return;
+    this.externalBlindNotified = true;
+    if (!desktop) {
+      this.settings.externalBlindHintShown = true;
+      void this.saveSettings();
+    }
+    new Notice(desktop
+      ? "Drive Vault Sync: notes that other apps add to the vault folder in Google Drive can't be seen with this sign-in (limited access). Open Settings → Drive Vault Sync and sign in through the browser with the “Desktop app” client to download them."
+      : "Drive Vault Sync: this phone uses limited Google access, so notes added by other apps arrive here after the computer imports them. To import them here too, sign in on the computer through the browser, then use “Sign in on another device”.", 20000);
+  }
+
+  private handleExternalHeld(count: number) {
+    if (!this.externalImportHeld) {
+      new Notice(`Drive Vault Sync: ${count} files added outside Obsidian are waiting. That is more than ${EXTERNAL_IMPORT_LIMIT}, so nothing was imported. Run “Preview files added outside Obsidian” to review them.`, 0);
+    }
+    this.externalImportHeld = true;
+  }
+
+  async previewExternalImport() {
+    if (!this.hasFullDriveAccess()) {
+      new Notice("This sign-in only sees files the plugin created. Sign in with full access in the plugin settings (desktop) to see files added by other apps.", 8000);
+      return;
+    }
+    const notice = new Notice("Looking for files added outside Obsidian…", 0);
+    try {
+      const state = await this.drive.loadRemoteState(this.settings.remoteFolderName, this.getVaultId());
+      const knownIds = new Set(Object.values(state.manifest.files).map((file) => file.driveFileId));
+      if (state.manifestFileId) knownIds.add(state.manifestFileId);
+      const adopted = this.pluginData.externalAdopted ?? {};
+      const candidates = await findChangedExternalFiles(
+        this.drive,
+        new ExternalPathResolver(this.drive, state.filesFolderId, state.rootFolderId),
+        externalScanSince(this.pluginData.lastExternalScanAt),
+        knownIds,
+        (path) => this.isIgnoredBySettings(path),
+        alreadyAdopted(adopted)
+      );
+      const preview = planExternalImport(state.manifest, candidates, adopted, this.externalMaxBytes());
+      await this.appendSyncLog("external-import-preview", { count: preview.plan.length, skipped: countSkipReasons(preview.skipped) });
+      notice.hide();
+      new ExternalPreviewModal(this.app, preview, this.settings.externalImportMode === "on", (count) => this.approveExternalImport(count)).open();
+    } catch (error) {
+      notice.hide();
+      new Notice(`Preview failed: ${error instanceof Error ? error.message : String(error)}`);
+      await this.appendSyncLog("external-import-preview-failed", this.errorDetails(error));
+    }
+  }
+
+  private async approveExternalImport(count: number) {
+    this.externalLargeImportApproved = count > EXTERNAL_IMPORT_LIMIT;
+    this.externalImportHeld = false;
+    if (this.settings.externalImportMode !== "on") {
+      this.settings.externalImportMode = "on";
+      await this.saveSettings();
+    }
+    await this.syncNow(true);
+  }
+
+  /** Cheap poll between syncs: does the vault folder hold files the last sync did not know about? */
+  private async hasNewExternalFiles(): Promise<boolean> {
+    if (!this.hasFullDriveAccess() || this.settings.externalImportMode !== "on" || this.externalImportHeld) return false;
+    if (Date.now() - this.lastExternalPollAt < EXTERNAL_POLL_INTERVAL_MS) return false;
+    this.lastExternalPollAt = Date.now();
+    try {
+      const { rootFolderId, filesFolderId } = await this.drive.getVaultFolderIds(this.settings.remoteFolderName);
+      if (!this.externalPollResolver?.matches(filesFolderId, rootFolderId)) {
+        this.externalPollResolver = new ExternalPathResolver(this.drive, filesFolderId, rootFolderId);
+      }
+      const knownIds = new Set<string>();
+      for (const entry of Object.values(this.pluginData.index ?? {})) if (entry.lastSyncedRemoteId) knownIds.add(entry.lastSyncedRemoteId);
+      for (const record of Object.values(this.pluginData.localManifest?.records ?? {})) if (record.fileId) knownIds.add(record.fileId);
+      const candidates = await findChangedExternalFiles(
+        this.drive,
+        this.externalPollResolver,
+        externalScanSince(this.pluginData.lastExternalScanAt),
+        knownIds,
+        (path) => this.isIgnoredBySettings(path),
+        alreadyAdopted(this.pluginData.externalAdopted ?? {})
+      );
+      return candidates.length > 0;
+    } catch (error) {
+      await this.appendSyncLog("cloud-watch-external-error", this.errorDetails(error));
+      return false;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -559,9 +739,9 @@ export default class DriveVaultSyncPlugin extends Plugin {
       this.dirtyPaths.clear();
       const summary = await this.syncEngine.syncNow(manual);
       if (summary) await this.recordSyncSuccess(summary);
-      if (summary?.deferred) this.scheduleDeferredRetry(summary.deferred);
       else await this.setSyncStatus({ ...this.pluginData.syncStatus, state: "idle" });
       await this.appendSyncLog("sync-finished", summary);
+      if (summary?.deferred) this.scheduleDeferredRetry(summary.deferred);
     } catch (error) {
       new Notice(`Google Drive sync failed: ${error instanceof Error ? error.message : String(error)}`);
       this.log("Sync failed", error instanceof Error ? error.message : String(error));
@@ -855,7 +1035,13 @@ export default class DriveVaultSyncPlugin extends Plugin {
         await this.appendSyncLog("cloud-watch-no-manifest");
         return;
       }
-      if (marker === this.pluginData.lastRemoteManifestVersion) return;
+      if (marker === this.pluginData.lastRemoteManifestVersion) {
+        if (await this.hasNewExternalFiles()) {
+          await this.appendSyncLog("cloud-watch-external-files");
+          await this.syncNow();
+        }
+        return;
+      }
       await this.appendSyncLog("cloud-watch-trigger-sync", { marker, previous: this.pluginData.lastRemoteManifestVersion });
       this.log("Cloud watch detected a remote change", { marker });
       // Remember the marker first so a failing sync is not retried every few seconds;
@@ -887,6 +1073,12 @@ export default class DriveVaultSyncPlugin extends Plugin {
   // -------------------------------------------------------------------------
 
   private registerCommands() {
+    this.addCommand({
+      id: "preview-external-files",
+      name: "Preview files added outside Obsidian (dry run)",
+      icon: "search",
+      callback: () => void this.previewExternalImport()
+    });
     this.addCommand({
       id: "sync-now",
       name: "Sync now",

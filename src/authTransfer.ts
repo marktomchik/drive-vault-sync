@@ -15,10 +15,21 @@ export function buildTransferUrl(payload: AuthTransferPayload): string {
   return `obsidian://drive-vault-sync?payload=${b64}`;
 }
 
+/** Accepts the bare code, the whole sign-in link, or the link as copied by a camera app or messenger. */
 export function decodeTransferPayload(raw: string): AuthTransferPayload {
-  const b64 = raw.replace(/-/g, "+").replace(/_/g, "/");
-  const json = atob(b64);
-  return JSON.parse(json) as AuthTransferPayload;
+  let text = raw.trim();
+  try {
+    text = decodeURIComponent(text);
+  } catch {
+    // Not URL-encoded.
+  }
+  const link = text.match(/payload=([^&#]+)/);
+  if (link) text = link[1];
+  text = text.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  while (text.length % 4) text += "=";
+  const payload = JSON.parse(atob(text)) as AuthTransferPayload | null;
+  if (!payload || payload.v !== 1 || typeof payload.encrypted !== "boolean") throw new Error("Not a sign-in code.");
+  return payload;
 }
 
 export async function encryptAuth(auth: StoredAuth, password: string): Promise<AuthTransferPayload> {

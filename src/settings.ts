@@ -1,9 +1,9 @@
 import { App, Notice, PluginSettingTab, Setting, setIcon } from "obsidian";
-import { runGoogleNetworkDiagnostics } from "./auth";
+import { canUseBrowserFlow, runGoogleNetworkDiagnostics } from "./auth";
 import type DriveVaultSyncPlugin from "./main";
 import { requestManualBackupName, showBackupRestoreModal } from "./modals";
 import { progressPercent } from "./progress";
-import { BackupMeta, DEFAULT_SETTINGS } from "./types";
+import { BackupMeta, DEFAULT_SETTINGS, ExternalImportMode } from "./types";
 
 const OAUTH_GUIDE_STEPS = [
   "Open console.cloud.google.com and create a project (any name).",
@@ -12,6 +12,13 @@ const OAUTH_GUIDE_STEPS = [
   "APIs & Services → Credentials → Create credentials → OAuth client ID.",
   "Application type: “TVs and Limited Input devices” (not “Web application”).",
   "Copy the Client ID and the Client secret into the fields below."
+];
+
+const DESKTOP_CLIENT_STEPS = [
+  "Open console.cloud.google.com → APIs & Services → Credentials, in the same project as your current client.",
+  "Create credentials → OAuth client ID → Application type “Desktop app” → Create.",
+  "Copy its Client ID and Client secret into the fields below.",
+  "Press “Sign in with full access”. Google warns that the app is unverified — it is your own client, so choose Continue and allow Drive access."
 ];
 
 export class DriveVaultSyncSettingTab extends PluginSettingTab {
@@ -164,11 +171,18 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
           });
       });
+    if (canUseBrowserFlow()) {
+      const desktop = containerEl.createEl("details", { cls: "dvs-guide" });
+      desktop.open = !!this.plugin.settings.desktopClientId;
+      desktop.createEl("summary", { text: "On a computer: full access with a “Desktop app” client (recommended)" });
+      desktop.createEl("p", { cls: "dvs-muted", text: "Lets the plugin import notes that other apps add to the vault folder in Google Drive. When both fields are filled in, Connect signs in through the browser and Step 2 can stay empty." });
+      this.renderDesktopClientFields(desktop);
+    }
     new Setting(containerEl)
       .setName("Step 3 — Sign in with Google")
       .setDesc("Opens Google in your browser and shows a short code to confirm.")
       .addButton((button) => button.setButtonText("Connect").setCta().onClick(async () => {
-        if (!this.plugin.settings.clientId || !this.plugin.settings.clientSecret) {
+        if (!this.plugin.canConnectWithFullAccess() && (!this.plugin.settings.clientId || !this.plugin.settings.clientSecret)) {
           new Notice("Enter the Client ID and Client secret first.");
           return;
         }
@@ -181,8 +195,48 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
       }));
     containerEl.createEl("p", {
       cls: "dvs-muted",
-      text: "Already set up on another device? Open these settings there, choose “Sign in on another device” and scan the QR code with this device's camera."
+      text: "Already set up on another device? Open these settings there, choose “Sign in on another device” and scan the QR code with this device's camera — or copy the link there and paste it below."
     });
+    let signInLink = "";
+    new Setting(containerEl)
+      .setName("Sign in with a link from another device")
+      .setDesc("Paste the link (or the text your camera read from the QR code) from “Sign in on another device”.")
+      .addTextArea((area) => {
+        area.setPlaceholder("obsidian://drive-vault-sync?payload=…").onChange((value) => { signInLink = value; });
+        area.inputEl.rows = 3;
+      })
+      .addButton((button) => button.setButtonText("Sign in").setCta().onClick(async () => {
+        if (!signInLink.trim()) {
+          new Notice("Paste the sign-in link first.");
+          return;
+        }
+        await this.plugin.handleAuthImport(signInLink);
+        this.display();
+      }));
+  }
+
+  private renderDesktopClientFields(containerEl: HTMLElement) {
+    const settings = this.plugin.settings;
+    new Setting(containerEl)
+      .setName("Desktop client ID")
+      .addText((text) => text
+        .setPlaceholder("1234567890-abc….apps.googleusercontent.com")
+        .setValue(settings.desktopClientId)
+        .onChange(async (value) => {
+          settings.desktopClientId = value.trim();
+          await this.plugin.saveSettings();
+        }));
+    new Setting(containerEl)
+      .setName("Desktop client secret")
+      .addText((text) => {
+        text.inputEl.type = "password";
+        text.setPlaceholder("Client secret")
+          .setValue(settings.desktopClientSecret)
+          .onChange(async (value) => {
+            settings.desktopClientSecret = value.trim();
+            await this.plugin.saveSettings();
+          });
+      });
   }
 
   private renderFirstSync(containerEl: HTMLElement) {
@@ -190,7 +244,7 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
     containerEl.createEl("p", { cls: "dvs-intro", text: "This is a one-time choice for this device. Automatic sync stays paused until you choose." });
     new Setting(containerEl)
       .setName("Download from Google Drive")
-      .setDesc("For a device you are adding to an existing setup. This vault is replaced with the cloud copy — you can keep files that exist only here.")
+      .setDesc("For a device you are adding to an existing setup. Files that already match the cloud stay as they are; only missing or different files are downloaded — you can keep files that exist only here.")
       .addButton((button) => button.setButtonText("Download").setCta().onClick(() => void this.runFirstSync("cloud-to-local")));
     new Setting(containerEl)
       .setName("Upload this vault")
@@ -451,6 +505,105 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
       .addButton((button) => button.setButtonText("Disconnect").setWarning().onClick(async () => {
         await this.plugin.disconnectGoogleDrive();
         this.display();
+      }));
+    this.renderFullAccess(containerEl);
+    this.renderExternalImport(containerEl);
+  }
+
+  /** Full Drive access (browser sign-in), needed to see files that other apps add. */
+  private renderFullAccess(containerEl: HTMLElement) {
+    const fullAccess = this.plugin.hasFullDriveAccess();
+    new Setting(containerEl)
+      .setName("Files added by other apps")
+      .setDesc(fullAccess
+        ? "On. Notes that other apps put into the vault folder in Google Drive are downloaded here too."
+        : "Off. This sign-in only sees files this plugin created, so notes that other apps add in Google Drive are not downloaded. Sign in through the browser with a “Desktop app” OAuth client to turn this on.");
+    if (!canUseBrowserFlow()) {
+      if (!fullAccess) {
+        containerEl.createEl("p", { cls: "dvs-muted", text: "On a phone: turn this on in the desktop app, then use “Sign in on another device” there and scan the QR code here." });
+      }
+      return;
+    }
+    const details = containerEl.createEl("details", { cls: "dvs-guide" });
+    details.createEl("summary", { text: fullAccess ? "Desktop app OAuth client" : "Turn on: create a “Desktop app” OAuth client" });
+    if (!fullAccess) {
+      const steps = details.createEl("ol");
+      for (const step of DESKTOP_CLIENT_STEPS) steps.createEl("li", { text: step });
+    }
+    this.renderDesktopClientFields(details);
+    const label = fullAccess ? "Sign in again" : "Sign in with full access";
+    new Setting(details)
+      .setName(label)
+      .setDesc("Opens Google in your browser. Your sync state and settings stay as they are. Afterwards, use “Sign in on another device” to update your phone.")
+      .addButton((button) => button.setButtonText(label).setCta().onClick(async () => {
+        if (!this.plugin.canConnectWithFullAccess()) {
+          new Notice("Enter the Desktop client ID and secret first.");
+          return;
+        }
+        try {
+          await this.plugin.connectGoogleDrive();
+          this.display();
+        } catch (error) {
+          new Notice(error instanceof Error ? error.message : "Could not sign in.");
+        }
+      }));
+  }
+
+  private renderExternalImport(containerEl: HTMLElement) {
+    const settings = this.plugin.settings;
+    new Setting(containerEl)
+      .setName("Import files added by other apps")
+      .setDesc("On: new and changed files that other apps put into the vault folder in Google Drive are downloaded during sync. The whole folder is checked on every manual sync and every few hours, so nothing is missed. Needs full access. More than 50 files at once always wait for your review. Local changes are never overwritten — both versions are kept.")
+      .addDropdown((dropdown) => dropdown
+        .addOption("off", "Off")
+        .addOption("on", "On")
+        .setValue(settings.externalImportMode === "on" ? "on" : "off")
+        .onChange(async (value) => {
+          settings.externalImportMode = value as ExternalImportMode;
+          this.plugin.externalImportHeld = false;
+          await this.plugin.saveSettings();
+        }))
+      .addButton((button) => button.setButtonText("Preview").onClick(() => void this.plugin.previewExternalImport()));
+    new Setting(containerEl)
+      .setName("Tidy up imported originals")
+      .setDesc("After a file added by another app is copied into the vault, its original in Google Drive goes to the Drive trash (it can be restored there for 30 days). This stops duplicate files with the same name piling up in the vault folder.")
+      .addToggle((toggle) => toggle.setValue(settings.externalTrashOriginals !== false).onChange(async (value) => {
+        settings.externalTrashOriginals = value;
+        await this.plugin.saveSettings();
+      }));
+    new Setting(containerEl)
+      .setName("Keep only the newest copy of a note")
+      .setDesc("When Google Drive holds several files with the same name for one note (for example when another app saved a new version instead of replacing the old one), the older copies go to the Drive trash after the newest version is in the vault. They can be restored there for 30 days. A copy newer than the vault's version is imported first, never trashed.")
+      .addToggle((toggle) => toggle.setValue(settings.externalDedupe !== false).onChange(async (value) => {
+        settings.externalDedupe = value;
+        await this.plugin.saveSettings();
+      }));
+    new Setting(containerEl)
+      .setName("Check the whole folder every, hours")
+      .setDesc("Lists every file in the vault folder in Google Drive to find files the quick check missed. A manual sync always does this.")
+      .addText((text) => text.setValue(String(settings.externalFullScanHours ?? DEFAULT_SETTINGS.externalFullScanHours)).onChange(async (value) => {
+        const hours = Number(value);
+        if (!Number.isFinite(hours) || hours < 1) return;
+        settings.externalFullScanHours = hours;
+        await this.plugin.saveSettings();
+      }));
+    new Setting(containerEl)
+      .setName("Sync recent files first, days")
+      .setDesc("Files changed in this many days are transferred first, newest first; everything else follows in the usual order. 0 turns this off.")
+      .addText((text) => text.setValue(String(settings.recentFirstDays ?? DEFAULT_SETTINGS.recentFirstDays)).onChange(async (value) => {
+        const days = Number(value);
+        if (!Number.isFinite(days) || days < 0) return;
+        settings.recentFirstDays = days;
+        await this.plugin.saveSettings();
+      }));
+    new Setting(containerEl)
+      .setName("Largest file to import, MB")
+      .setDesc("Bigger files are skipped so phones don't run out of memory.")
+      .addText((text) => text.setValue(String(settings.externalMaxFileSizeMB)).onChange(async (value) => {
+        const megabytes = Number(value);
+        if (!Number.isFinite(megabytes) || megabytes <= 0) return;
+        settings.externalMaxFileSizeMB = megabytes;
+        await this.plugin.saveSettings();
       }));
   }
 

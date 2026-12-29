@@ -139,7 +139,7 @@ export class GoogleDriveProvider implements SyncProvider {
   }
 }
 
-function mimeType(path: string, isText: boolean): string {
+export function mimeType(path: string, isText: boolean): string {
   if (!isText) return "application/octet-stream";
   if (path.endsWith(".md")) return "text/markdown; charset=utf-8";
   if (path.endsWith(".json")) return "application/json; charset=utf-8";

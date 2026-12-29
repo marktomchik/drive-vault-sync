@@ -394,3 +394,19 @@ test("a download never replaces text typed while it was in flight", async () => 
   assert.match(vault.files.get("Note.md").content, /typed meanwhile/);
   assert.match(vault.files.get("Note.md").content, /from laptop/);
 });
+
+test("a note being typed in is not deleted by a deletion from another device", async () => {
+  const { app, vault } = createVault({ "Gone.md": "text" });
+  const drive = createDrive();
+  const { engine } = createEngine({ app, drive });
+  await engine.syncNow(false);
+  Object.assign(drive.state.manifest.files["Gone.md"], { deleted: true, deviceId: "device-b", deletedAt: Date.now() });
+  const file = vault.files.get("Gone.md").file;
+  file.stat = { ...file.stat, mtime: Date.now() };
+  app.openViews.push(new shim.MarkdownView(file, "text"));
+  assert.equal((await engine.syncNow(false)).deferred, 1);
+  assert.ok(vault.files.has("Gone.md"), "the open note stays");
+  app.openViews.length = 0;
+  file.stat = { ...file.stat, mtime: Date.now() - 60000 };
+  assert.equal((await engine.syncNow(false)).localDeletes, 1);
+});

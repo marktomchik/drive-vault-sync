@@ -1,6 +1,7 @@
 name: Release
 
 # Publishes a release whenever manifest.json on main carries a version that has no release yet.
+# main.js is always built from src/, and only after every check has passed.
 # The workflow creates the tag itself (tag = version, without a "v" prefix, as Obsidian requires).
 on:
   push:
@@ -9,11 +10,19 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  release:
+  build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      exists: ${{ steps.version.outputs.exists }}
     steps:
       - uses: actions/checkout@v4
 
@@ -22,56 +31,60 @@ jobs:
           node-version: 20
           cache: npm
 
-      - name: Read version
-        id: version
-        run: echo "version=$(node -p "require('./manifest.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Check that all version files agree
+        run: node scripts/check-versions.mjs
 
-      - name: Check for an existing release
-        id: existing
+      - name: Look for an existing release
+        id: version
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "${{ steps.version.outputs.version }}" >/dev/null 2>&1; then
+          version="$(node -p "require('./manifest.json').version")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # Listing fails the job on a network error, so an outage is never mistaken for "no release yet".
+          tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')"
+          if grep -qxF "$version" <<< "$tags"; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release $version already exists; nothing to publish."
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build
-        if: steps.existing.outputs.exists == 'false'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          version="${{ steps.version.outputs.version }}"
-          patch_dir="patches/$version"
-          if [ -f "$patch_dir/BASE" ]; then
-            # Patched release: the source in src/ is older than the released bundle,
-            # so main.js is the BASE release's main.js with this version's patch applied.
-            base="$(tr -d '[:space:]' < "$patch_dir/BASE")"
-            gh release download "$base" --pattern main.js --output base-main.js
-            node "$patch_dir/apply.mjs" base-main.js main.js
-            node --check main.js
-            BUNDLE="$PWD/main.js" node --test "$patch_dir/patch.test.mjs"
-            if [ ! -f styles.css ]; then gh release download "$base" --pattern styles.css --output styles.css; fi
-          elif ls patches/*/BASE >/dev/null 2>&1; then
-            # src/ is older than the released bundle (1.2.0 and later were shipped as patches).
-            # Building it would silently drop every patched feature, as happened with 1.3.3.
-            echo "::error::No patches/$version/ folder. Releases after 1.2.0 must be a patch on the previous release (see patches/)."
-            exit 1
-          else
-            npm ci
-            npm test
-            npm run build
-          fi
+      - run: npm ci
+      - run: npm test
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin
+          path: |
+            main.js
+            manifest.json
+            styles.css
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: needs.build.outputs.exists == 'false'
+    runs-on: ubuntu-latest
+    # The only job that may write to the repository; it runs no project or npm code.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin
 
       - name: Create release
-        if: steps.existing.outputs.exists == 'false'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          version="${{ steps.version.outputs.version }}"
-          gh release create "$version" \
+          gh release create "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
-            --title "$version" \
+            --title "$VERSION" \
             --generate-notes \
             main.js manifest.json styles.css

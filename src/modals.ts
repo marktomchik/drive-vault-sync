@@ -1,6 +1,7 @@
 import { App, Modal, Notice, Platform, Setting, TFile, setIcon } from "obsidian";
-import { DeviceFlowSession } from "./auth";
+import { BrowserFlowSession, DeviceFlowSession } from "./auth";
 import { AuthTransferPayload, buildTransferUrl, decryptAuth, encryptAuth, generateQRCodeDataUrl } from "./authTransfer";
+import { EXTERNAL_IMPORT_LIMIT, ExternalPlan, countSkipReasons } from "./externalImport";
 import {
   STAGE_LABELS,
   activeVerb,
@@ -203,6 +204,102 @@ export class DeviceFlowModal extends Modal {
     const remaining = Math.max(0, Math.ceil((this.session.device.expires_in * 1000 - (Date.now() - this.openedAt)) / 1000));
     this.countdownEl.setText(`The code expires in ${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}.`);
   }
+}
+
+/** Shown while the browser sign-in ("Desktop app" client, full access) is waiting for Google. */
+export class BrowserFlowModal extends Modal {
+  private statusEl!: HTMLElement;
+
+  constructor(app: App, private session: BrowserFlowSession) {
+    super(app);
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    this.modalEl.addClass("dvs-modal");
+    this.titleEl.setText("Sign in with Google");
+    contentEl.empty();
+    const steps = contentEl.createEl("ol", { cls: "dvs-steps" });
+    steps.createEl("li", { text: "Your browser opened Google's sign-in page. Choose the account that stores your vault." });
+    steps.createEl("li", { text: "Allow access to Google Drive. Google may warn that the app is unverified: it is your own OAuth client, so choose Continue." });
+    steps.createEl("li", { text: "When the page says “Signed in”, come back here." });
+    this.statusEl = contentEl.createDiv("dvs-waiting");
+    const spinner = this.statusEl.createSpan("dvs-spinner");
+    setIcon(spinner, "loader");
+    this.statusEl.createSpan({ text: "Waiting for Google…" });
+    new Setting(contentEl)
+      .addButton((button) => button.setButtonText("Open the sign-in page again").setCta().onClick(() => window.open(this.session.authUrl, "_blank")))
+      .addButton((button) => button.setButtonText("Cancel").onClick(() => {
+        this.session.cancel();
+        this.close();
+      }));
+    this.session.done.then(() => this.close()).catch((error) => {
+      this.statusEl.empty();
+      this.statusEl.addClass("dvs-error-text");
+      this.statusEl.setText(error instanceof Error ? error.message : "Sign-in failed.");
+    });
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Files added by other apps
+// ---------------------------------------------------------------------------
+
+const EXTERNAL_PREVIEW_ROWS = 40;
+
+/** Dry run of the external import: lists what would be imported before anything is downloaded. */
+export class ExternalPreviewModal extends Modal {
+  constructor(app: App, private preview: ExternalPlan, private importEnabled: boolean, private onApprove: (count: number) => Promise<void>) {
+    super(app);
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    const { plan, skipped } = this.preview;
+    const added = plan.filter((item) => item.action === "new").length;
+    contentEl.empty();
+    this.setTitle("Files added outside Obsidian");
+    contentEl.createEl("p", {
+      text: plan.length === 0
+        ? "Nothing to import right now. No files were downloaded or changed."
+        : `${plan.length} file${plan.length === 1 ? "" : "s"} would be imported: ${added} new, ${plan.length - added} updated. This is a preview — nothing has been downloaded or changed yet.`
+    });
+    if (plan.length > EXTERNAL_IMPORT_LIMIT) {
+      contentEl.createEl("p", { cls: "mod-warning", text: `That is more than ${EXTERNAL_IMPORT_LIMIT} files. Check the list carefully before importing.` });
+    }
+    if (plan.length > 0) {
+      const list = contentEl.createEl("ul");
+      for (const item of plan.slice(0, EXTERNAL_PREVIEW_ROWS)) {
+        list.createEl("li", { text: `${item.action === "new" ? "new" : "update"} · ${item.path} · ${formatRoundedBytes(item.size)}` });
+      }
+      if (plan.length > EXTERNAL_PREVIEW_ROWS) contentEl.createEl("p", { cls: "dvs-muted", text: `…and ${plan.length - EXTERNAL_PREVIEW_ROWS} more.` });
+    }
+    const reasons = Object.entries(countSkipReasons(skipped));
+    if (reasons.length > 0) contentEl.createEl("p", { cls: "dvs-muted", text: `Skipped: ${reasons.map(([reason, count]) => `${reason} ${count}`).join(", ")}` });
+    contentEl.createEl("p", { cls: "dvs-muted", text: "Local notes are never overwritten blindly: if a note was changed here, both versions are kept. Nothing is deleted. Files in dot-folders (.obsidian and others) are ignored." });
+    const actions = new Setting(contentEl);
+    if (plan.length > 0) {
+      actions.addButton((button) => button.setButtonText(this.importEnabled ? "Import now" : "Turn on import and sync").setCta().onClick(async () => {
+        this.close();
+        await this.onApprove(plan.length);
+      }));
+    }
+    actions.addButton((button) => button.setButtonText("Close").onClick(() => this.close()));
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+function formatRoundedBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
 }
 
 // ---------------------------------------------------------------------------
@@ -679,7 +776,7 @@ export function chooseInitialSyncDirection(app: App): Promise<InitialSyncDirecti
       if (recommended) card.createDiv({ cls: "dvs-choice-badge", text: "Most common" });
       card.addEventListener("click", onPick);
     };
-    choice("cloud-download", "Download from Google Drive", "Use this when the vault is already synced from another device. This device is replaced with the cloud copy; you can keep files that exist only here.", () => finish("cloud-to-local"), true);
+    choice("cloud-download", "Download from Google Drive", "Use this when the vault is already synced from another device. Files that already match the cloud stay as they are; only missing or different files are downloaded (different local versions are backed up first). You can keep files that exist only here.", () => finish("cloud-to-local"), true);
     choice("cloud-upload", "Upload this vault", "Use this for your very first device. The cloud copy is replaced with this vault and other devices follow it.", () => finish("local-to-cloud"));
     new Setting(modal.contentEl).addButton((button) => button.setButtonText("Decide later").onClick(() => finish(null)));
   });
@@ -849,7 +946,8 @@ export class AuthExportModal extends Modal {
       const payload: AuthTransferPayload = this.usePassword
         ? await encryptAuth(this.auth, this.password)
         : { v: 1, encrypted: false, auth: this.auth };
-      const qrDataUrl = await generateQRCodeDataUrl(buildTransferUrl(payload));
+      const link = buildTransferUrl(payload);
+      const qrDataUrl = await generateQRCodeDataUrl(link);
       this.qrEl.empty();
       this.qrEl.createEl("img", { attr: { alt: "QR code for signing in on another device", src: qrDataUrl }, cls: "dvs-qr" });
       this.qrEl.createEl("p", {
@@ -858,6 +956,11 @@ export class AuthExportModal extends Modal {
           : "Not password-protected: scan it right away and close this window.",
         cls: "dvs-muted"
       });
+      this.qrEl.createEl("p", {
+        text: "Does the camera only search the text instead of opening Obsidian? Copy the link, send it to the other device (for example to yourself in a messenger), and paste it there under “Sign in with a link from another device”.",
+        cls: "dvs-muted"
+      });
+      this.qrEl.createEl("button", { text: "Copy sign-in link", cls: "mod-cta" }).addEventListener("click", () => void copySignInLink(link));
     } catch (error) {
       this.errorEl.setText(error instanceof Error ? error.message : "Could not generate the QR code.");
     } finally {
@@ -868,6 +971,15 @@ export class AuthExportModal extends Modal {
 
   onClose() {
     this.contentEl.empty();
+  }
+}
+
+async function copySignInLink(link: string) {
+  try {
+    await navigator.clipboard.writeText(link);
+    new Notice("Sign-in link copied. It contains your Google access — delete the message after use.");
+  } catch {
+    new Notice("Could not copy the link.");
   }
 }
 
