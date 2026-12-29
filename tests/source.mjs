@@ -9,8 +9,11 @@ const shimPath = path.resolve("tests/obsidian-shim.mjs");
 export const shim = await import(pathToFileURL(shimPath).href);
 globalThis.window = globalThis;
 
-/** @param {Record<string, string[]>} modules e.g. { sync: ["SyncEngine"] } for src/sync.ts */
-export async function loadSource(modules) {
+/**
+ * @param {Record<string, string[]>} modules e.g. { sync: ["SyncEngine"] } for src/sync.ts
+ * @param {string} [dialogs] Module source that replaces src/modals.ts, so a test can answer the dialogs.
+ */
+export async function loadSource(modules, dialogs) {
   const directory = mkdtempSync(path.join(tmpdir(), "dvs-test-"));
   const outfile = path.join(directory, "source.mjs");
   try {
@@ -27,6 +30,10 @@ export async function loadSource(modules) {
       plugins: [{
         name: "obsidian-shim",
         setup(pluginBuild) {
+          if (dialogs) {
+            pluginBuild.onResolve({ filter: /^\.\/modals$/ }, () => ({ path: "modals", namespace: "dialogs" }));
+            pluginBuild.onLoad({ filter: /.*/, namespace: "dialogs" }, () => ({ contents: dialogs, loader: "js" }));
+          }
           // External, so the test and the bundle share one copy (instanceof TFile must work across both).
           pluginBuild.onResolve({ filter: /^obsidian$/ }, () => ({ path: pathToFileURL(shimPath).href, external: true }));
           pluginBuild.onResolve({ filter: /^qrcode$/ }, () => ({ path: "qrcode", namespace: "stub" }));

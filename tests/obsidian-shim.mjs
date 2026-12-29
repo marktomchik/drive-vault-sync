@@ -20,7 +20,8 @@ export class MarkdownView {
 }
 
 export function normalizePath(path) {
-  return path.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\.\//, "");
+  // Like Obsidian: one kind of slash and space, and composed Unicode letters (NFC).
+  return path.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\.\//, "").replace(/[\u00A0\u202F]/g, " ").normalize("NFC");
 }
 
 export const notices = [];
