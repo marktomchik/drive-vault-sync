@@ -140,14 +140,14 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName("Connect Google Drive").setHeading();
     containerEl.createEl("p", {
       cls: "dvs-intro",
-      text: "Your notes are stored in your own Google Drive, in a folder only this plugin can access. Google requires every user to create a free “OAuth client” once — it takes about five minutes."
+      text: "Your notes are stored in your own Google Drive, in a folder this plugin creates. Google requires every user to create a free “OAuth client” once — it takes about five minutes."
     });
 
     const guide = containerEl.createEl("details", { cls: "dvs-guide" });
     guide.createEl("summary", { text: "Step 1 — Create a Google OAuth client (step-by-step guide)" });
     const list = guide.createEl("ol");
     for (const step of OAUTH_GUIDE_STEPS) list.createEl("li", { text: step });
-    guide.createEl("p", { cls: "dvs-muted", text: "Access is limited to files this plugin creates (scope drive.file) — it cannot see the rest of your Google Drive." });
+    guide.createEl("p", { cls: "dvs-muted", text: "Unless you choose otherwise, access is limited to files this plugin creates (scope drive.file) — it cannot see the rest of your Google Drive." });
 
     new Setting(containerEl)
       .setName("Step 2 — Client ID")
@@ -161,7 +161,7 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
         }));
     new Setting(containerEl)
       .setName("Client secret")
-      .setDesc("Stored only in this vault's plugin data.")
+      .setDesc("Stored only on this device, in the plugin's data file inside the vault's hidden settings folder. If you copy or share the whole vault folder, delete that file first.")
       .addText((text) => {
         text.inputEl.type = "password";
         text.setPlaceholder("Client secret")
@@ -174,15 +174,22 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
     if (canUseBrowserFlow()) {
       const desktop = containerEl.createEl("details", { cls: "dvs-guide" });
       desktop.open = !!this.plugin.settings.desktopClientId;
-      desktop.createEl("summary", { text: "On a computer: full access with a “Desktop app” client (recommended)" });
-      desktop.createEl("p", { cls: "dvs-muted", text: "Lets the plugin import notes that other apps add to the vault folder in Google Drive. When both fields are filled in, Connect signs in through the browser and Step 2 can stay empty." });
+      desktop.createEl("summary", { text: "On a computer: sign in through the browser with a “Desktop app” client" });
+      desktop.createEl("p", { cls: "dvs-muted", text: "When both fields are filled in, Connect signs in through the browser and Step 2 can stay empty." });
       this.renderDesktopClientFields(desktop);
+      new Setting(desktop)
+        .setName("Allow access to the whole Google Drive")
+        .setDesc("Leave this off unless other apps put notes into the vault folder in Google Drive. When on, the plugin could read, change and delete every file in your Google Drive, not only its own folder.")
+        .addToggle((toggle) => toggle.setValue(this.plugin.settings.fullDriveAccess).onChange(async (value) => {
+          this.plugin.settings.fullDriveAccess = value;
+          await this.plugin.saveSettings();
+        }));
     }
     new Setting(containerEl)
       .setName("Step 3 — Sign in with Google")
       .setDesc("Opens Google in your browser and shows a short code to confirm.")
       .addButton((button) => button.setButtonText("Connect").setCta().onClick(async () => {
-        if (!this.plugin.canConnectWithFullAccess() && (!this.plugin.settings.clientId || !this.plugin.settings.clientSecret)) {
+        if (!this.plugin.canConnectInBrowser() && (!this.plugin.settings.clientId || !this.plugin.settings.clientSecret)) {
           new Notice("Enter the Client ID and Client secret first.");
           return;
         }
@@ -517,7 +524,7 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
       .setName("Files added by other apps")
       .setDesc(fullAccess
         ? "On. Notes that other apps put into the vault folder in Google Drive are downloaded here too."
-        : "Off. This sign-in only sees files this plugin created, so notes that other apps add in Google Drive are not downloaded. Sign in through the browser with a “Desktop app” OAuth client to turn this on.");
+        : "Off. This sign-in only sees files this plugin created, so notes that other apps add in Google Drive are not downloaded. Leave it like this unless you need them: turning it on gives the plugin access to your whole Google Drive.");
     if (!canUseBrowserFlow()) {
       if (!fullAccess) {
         containerEl.createEl("p", { cls: "dvs-muted", text: "On a phone: turn this on in the desktop app, then use “Sign in on another device” there and scan the QR code here." });
@@ -536,12 +543,12 @@ export class DriveVaultSyncSettingTab extends PluginSettingTab {
       .setName(label)
       .setDesc("Opens Google in your browser. Your sync state and settings stay as they are. Afterwards, use “Sign in on another device” to update your phone.")
       .addButton((button) => button.setButtonText(label).setCta().onClick(async () => {
-        if (!this.plugin.canConnectWithFullAccess()) {
+        if (!this.plugin.canConnectInBrowser()) {
           new Notice("Enter the Desktop client ID and secret first.");
           return;
         }
         try {
-          await this.plugin.connectGoogleDrive();
+          await this.plugin.connectGoogleDrive(true);
           this.display();
         } catch (error) {
           new Notice(error instanceof Error ? error.message : "Could not sign in.");

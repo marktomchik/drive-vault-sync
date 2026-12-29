@@ -1,10 +1,12 @@
 // Browser sign-in: a real local web server, with Google's token endpoint replaced.
 import assert from "node:assert/strict";
 import http from "node:http";
+import net from "node:net";
 import test from "node:test";
 import { loadSource, shim } from "./source.mjs";
 
 const FULL = "https://www.googleapis.com/auth/drive";
+const LIMITED = "https://www.googleapis.com/auth/drive.file";
 const { GoogleAuth, canUseBrowserFlow, hasFullDriveScope } = await loadSource({ auth: ["GoogleAuth", "canUseBrowserFlow", "hasFullDriveScope"] });
 globalThis.require = (id) => {
   if (id === "http") return http;
@@ -44,7 +46,7 @@ const redirect = (session, query) => {
 test("signs in: PKCE challenge matches the verifier, tokens and the client are stored", async () => {
   const requests = answerTokenRequests(() => ({ access_token: "AT", refresh_token: "RT", expires_in: 3600, scope: FULL }));
   const { auth, saved } = createAuth();
-  const session = await auth.startBrowserFlow();
+  const session = await auth.startBrowserFlow(true);
   const url = new URL(session.authUrl);
   assert.equal(url.origin + url.pathname, "https://accounts.google.com/o/oauth2/v2/auth");
   assert.equal(url.searchParams.get("scope"), FULL);
@@ -74,17 +76,86 @@ test("the token is refreshed with the client it was issued to, not the one in th
   assert.equal(requests[1].body.client_id, "tv-id", "sign-ins from 1.0.x keep using the settings");
 });
 
-test("a denied or forged answer never signs in", async () => {
-  const requests = answerTokenRequests(() => ({ access_token: "AT", refresh_token: "RT", expires_in: 3600, scope: FULL }));
+test("only files of the plugin are asked for unless full access was chosen", async () => {
+  answerTokenRequests(() => ({ access_token: "AT", refresh_token: "RT", expires_in: 3600, scope: LIMITED }));
   const { auth } = createAuth();
-  for (const [query, message] of [[{ error: "access_denied" }, /denied/], [{ code: "c", state: "forged" }, /unexpected answer/]]) {
-    const session = await auth.startBrowserFlow();
-    const failed = assert.rejects(session.done, message);
-    assert.equal(await redirect(session, query), 400);
-    await failed;
-  }
+  const session = await auth.startBrowserFlow();
+  assert.equal(new URL(session.authUrl).searchParams.get("scope"), LIMITED);
+  await redirect(session, { code: "c" });
+  assert.equal(hasFullDriveScope(await session.done), false);
+});
+
+test("a sign-in without permission for Drive is refused with an explanation", async () => {
+  answerTokenRequests(() => ({ access_token: "AT", refresh_token: "RT", expires_in: 3600, scope: "openid" }));
+  const { auth, saved } = createAuth();
+  const session = await auth.startBrowserFlow();
+  const failed = assert.rejects(session.done, /did not allow access to Google Drive/);
+  await redirect(session, { code: "c" });
+  await failed;
+  assert.equal(saved.length, 0);
+});
+
+test("a denied answer ends the sign-in", async () => {
+  const requests = answerTokenRequests(() => ({ access_token: "AT" }));
+  const { auth } = createAuth();
+  const session = await auth.startBrowserFlow();
+  const failed = assert.rejects(session.done, /denied/);
+  assert.equal(await redirect(session, { error: "access_denied" }), 400);
+  await failed;
   assert.equal(requests.length, 0);
   assert.equal(auth.getAuth(), undefined);
+});
+
+test("requests that are not Google's answer neither sign in nor break the sign-in", async () => {
+  const requests = answerTokenRequests(() => ({ access_token: "AT", refresh_token: "RT", expires_in: 3600, scope: LIMITED }));
+  const { auth } = createAuth();
+  const session = await auth.startBrowserFlow();
+  session.done.catch(() => undefined);
+  const { hostname, port } = new URL(new URL(session.authUrl).searchParams.get("redirect_uri"));
+  const raw = (text) => new Promise((resolve) => {
+    const socket = net.connect(Number(port), hostname, () => socket.write(text));
+    socket.on("data", () => socket.destroy()).on("error", () => {}).on("close", resolve);
+  });
+  assert.equal(await get(`http://${hostname}:${port}/`), 404);
+  assert.equal(await redirect(session, { code: "stolen", state: "forged" }), 404);
+  assert.equal(await redirect(session, { error: "access_denied", state: "forged" }), 404);
+  await raw("GET // HTTP/1.1\r\nHost: x\r\n\r\n");
+  await raw("GET http://[ HTTP/1.1\r\nHost: x\r\n\r\n");
+  await raw("not http at all\r\n\r\n");
+  assert.equal(requests.length, 0);
+  assert.equal(await redirect(session, { code: "real" }), 200);
+  assert.equal((await session.done).access_token, "AT");
+  assert.equal(requests[0].body.code, "real");
+  await assert.rejects(get(`http://${hostname}:${port}/`), /ECONNREFUSED/, "the local server is closed afterwards");
+});
+
+test("a new sign-in is not stored before the plugin allows it", async () => {
+  answerTokenRequests(() => ({ access_token: "AT", refresh_token: "RT", expires_in: 3600, scope: LIMITED }));
+  const { auth, saved } = createAuth();
+  let allow;
+  auth.beforeReplace = () => new Promise((resolve) => { allow = resolve; });
+  const session = await auth.startBrowserFlow();
+  await redirect(session, { code: "c" });
+  while (!allow) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(auth.getAuth(), undefined);
+  allow();
+  await session.done;
+  assert.equal(saved.length, 1);
+});
+
+test("revoking tells Google to cancel the access and reports honestly when that failed", async () => {
+  const { auth } = createAuth();
+  const answers = [{ status: 200, json: {} }, { status: 400, json: { error: "invalid_token" } }, { status: 503, json: {} }];
+  const requests = [];
+  shim.network.request = async (options) => { requests.push(options); return answers[requests.length - 1]; };
+  for (const expected of [true, true, false]) {
+    auth.setAuth({ access_token: "AT", refresh_token: "RT", expires_at: 1 });
+    assert.equal(await auth.revoke(), expected);
+  }
+  assert.equal(requests[0].url, "https://oauth2.googleapis.com/revoke");
+  assert.equal(requests[0].body, "token=RT");
+  shim.network.request = async () => { throw new Error("net::ERR_INTERNET_DISCONNECTED"); };
+  assert.equal(await auth.revoke(), false);
 });
 
 test("other paths (favicon) do not end the sign-in; Cancel does", async () => {

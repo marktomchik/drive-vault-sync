@@ -24,7 +24,7 @@
   "devDependencies": {
     "@types/node": "^20.11.30",
     "@types/qrcode": "^1.5.6",
-    "esbuild": "^0.21.5",
+    "esbuild": "^0.28.2",
     "eslint": "^9.39.5",
     "eslint-plugin-obsidianmd": "^0.5.1",
     "obsidian": "^1.5.12",
@@ -37,5 +37,8 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/marktomchik/drive-vault-sync.git"
+  },
+  "overrides": {
+    "minimatch@^9.0.0": "^11.0.31"
   }
 }

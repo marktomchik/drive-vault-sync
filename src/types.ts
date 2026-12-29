@@ -7,6 +7,8 @@ export type DriveVaultSyncSettings = {
   clientSecret: string;
   desktopClientId: string;
   desktopClientSecret: string;
+  /** Ask Google for the whole Drive when signing in through the browser, not only for the files of this plugin. */
+  fullDriveAccess: boolean;
   deviceName: string;
   conflictPolicy: ConflictPolicy;
   remoteFolderName: string;
@@ -424,6 +426,7 @@ export const DEFAULT_SETTINGS: DriveVaultSyncSettings = {
   clientSecret: "",
   desktopClientId: "",
   desktopClientSecret: "",
+  fullDriveAccess: false,
   deviceName: "",
   conflictPolicy: "keep-both",
   remoteFolderName: "ObsidianGoogleDriveSync",

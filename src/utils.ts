@@ -41,7 +41,9 @@ export function normalizeVaultPath(path: string): string {
   return normalizePath(path).replace(/^\/+/, "");
 }
 
+/** Hidden folders are always excluded, whatever the user's list says: the settings folder holds the Google sign-in. */
 export function isIgnored(path: string, ignoredPatterns: string[]): boolean {
+  if (path.split("/").some((part) => part.startsWith("."))) return true;
   const normalized = normalizeVaultPath(path);
   return ignoredPatterns.some((pattern) => {
     const clean = normalizeVaultPath(pattern.trim());
@@ -105,6 +107,10 @@ const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
 export function unstorableReason(path: string): string | undefined {
   if (!Platform.isWin && !Platform.isAndroidApp) return undefined;
   const system = Platform.isWin ? "Windows" : "Android";
+  // Windows also opens hidden folders by a short name: “OBSIDI~1” can be `.obsidian`, where plugins live.
+  if (Platform.isWin && /^[^./]{1,8}~\d+\//.test(path)) {
+    return `Windows could mistake the folder “${path.split("/")[0]}” for a hidden one. Rename the folder on another device; it stays safe in the cloud.`;
+  }
   for (const part of path.split("/")) {
     const char = /[<>:"|?*]/.exec(part)?.[0];
     if (char) return `${system} does not allow “${char}” in file names. Rename the file on another device; it stays safe in the cloud.`;

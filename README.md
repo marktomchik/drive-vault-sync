@@ -47,7 +47,7 @@ That's it. The plugin now syncs a few seconds after you stop typing, when Obsidi
 | Command **Sync now** | Starts a sync (add it to the mobile toolbar for one-tap sync). |
 | Command **Show sync progress** | Opens the live progress window. |
 | Command **Show files that failed to sync** | Lists problem files with their errors. |
-| Command **Open sync log** | A copyable report of the sync state and recent activity — safe to share, it contains no secrets or note contents. |
+| Command **Open sync log** | A copyable report of the sync state and recent activity — names of notes, devices and accounts are hidden unless you turn on **Show names**; it never contains your sign-in or the text of your notes. |
 | Command **Sync, then open today's daily note** | Syncs first, then opens today's note (uses your Daily notes folder and format). |
 
 ## Phones and tablets
@@ -59,7 +59,7 @@ That's it. The plugin now syncs a few seconds after you stop typing, when Obsidi
 ## How your data is stored
 
 - Files are uploaded to a folder in your Google Drive (default `ObsidianGoogleDriveSync`) together with an index file that tracks what each device has synced.
-- With the default sign-in (device code) the plugin uses the `drive.file` scope: it can only see files it created itself. Signing in through the browser with a "Desktop app" OAuth client gives full Drive access, which lets the plugin import files that other apps put into the vault folder (see *Files added by other apps*).
+- With the default sign-in (device code) the plugin uses the `drive.file` scope: it can only see files it created itself. Signing in through the browser with a "Desktop app" OAuth client asks for the same limited access, unless you turn on **Allow access to the whole Google Drive**, which lets the plugin import files that other apps put into the vault folder (see *Files added by other apps*).
 - Your Google sign-in token and OAuth client secret are stored in the plugin's data file inside your vault's configuration folder. Don't share or commit that file.
 - Conflict copies and diagnostic files are kept in the hidden `.sync/` folder of your vault.
 

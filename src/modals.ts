@@ -1,6 +1,6 @@
 import { App, Modal, Notice, Platform, Setting, TFile, setIcon } from "obsidian";
 import { BrowserFlowSession, DeviceFlowSession } from "./auth";
-import { AuthTransferPayload, buildTransferUrl, decryptAuth, encryptAuth, generateQRCodeDataUrl } from "./authTransfer";
+import { EncryptedPayload, MIN_TRANSFER_PASSWORD, buildTransferUrl, decryptAuth, encryptAuth, generateQRCodeDataUrl } from "./authTransfer";
 import { EXTERNAL_IMPORT_LIMIT, ExternalPlan, countSkipReasons } from "./externalImport";
 import {
   STAGE_LABELS,
@@ -196,6 +196,8 @@ export class DeviceFlowModal extends Modal {
   }
 
   onClose() {
+    // However the window was closed: a sign-in nobody sees any more must not finish later.
+    this.session.cancel();
     if (this.timerId !== undefined) window.clearInterval(this.timerId);
     this.contentEl.empty();
   }
@@ -241,6 +243,8 @@ export class BrowserFlowModal extends Modal {
   }
 
   onClose() {
+    // Without effect once Google has answered.
+    this.session.cancel();
     this.contentEl.empty();
   }
 }
@@ -608,8 +612,9 @@ function finishedHeadline(state: SyncProgressState): string {
 
 export class SyncLogModal extends Modal {
   private textArea?: HTMLTextAreaElement;
+  private withNames = false;
 
-  constructor(app: App, private loadReport: () => Promise<string>) {
+  constructor(app: App, private loadReport: (withNames: boolean) => Promise<string>) {
     super(app);
   }
 
@@ -618,11 +623,18 @@ export class SyncLogModal extends Modal {
     this.titleEl.setText("Sync log");
     const { contentEl } = this;
     contentEl.empty();
-    intro(contentEl, "A snapshot of the current sync state and recent activity. Secrets and note contents are never included, so it is safe to share when asking for help.");
+    intro(contentEl, "A snapshot of the current sync state and recent activity. Your sign-in and the text of your notes are never included. Names of notes, folders and devices and your address are hidden, so you can share it when asking for help.");
     this.textArea = contentEl.createEl("textarea", { cls: "dvs-log-textarea" });
     this.textArea.setAttr("readonly", "true");
     this.textArea.setAttr("spellcheck", "false");
     this.textArea.value = "Collecting…";
+    new Setting(contentEl)
+      .setName("Show names")
+      .setDesc("For your own eyes: with names shown, the log tells what your notes are called.")
+      .addToggle((toggle) => toggle.setValue(false).onChange((value) => {
+        this.withNames = value;
+        void this.refresh();
+      }));
     new Setting(contentEl)
       .addButton((button) => button.setButtonText("Copy").setCta().onClick(() => {
         if (this.textArea) void copyToClipboard(this.textArea.value, "Sync log copied.");
@@ -640,7 +652,7 @@ export class SyncLogModal extends Modal {
     if (!this.textArea) return;
     this.textArea.value = "Collecting…";
     try {
-      this.textArea.value = await this.loadReport();
+      this.textArea.value = await this.loadReport(this.withNames);
     } catch (error) {
       this.textArea.value = `Could not build the sync log: ${error instanceof Error ? error.message : String(error)}`;
     }
@@ -688,7 +700,7 @@ export class SyncFailuresModal extends Modal {
         this.handlers.retry();
         this.close();
       }))
-      .addButton((button) => button.setButtonText("Copy all errors").onClick(() => void copyToClipboard(buildFailureReport(failures), "All errors copied.")))
+      .addButton((button) => button.setButtonText("Copy all errors").onClick(() => void copyToClipboard(buildFailureReport(failures), "All errors copied. They contain the names of your notes.")))
       .addButton((button) => button.setButtonText("Clear list").setWarning().onClick(async () => {
         await this.handlers.clearAll();
         this.render();
@@ -701,7 +713,7 @@ export class SyncFailuresModal extends Modal {
       const actions = head.createDiv("dvs-failure-actions");
       const copy = actions.createEl("button", { attr: { "aria-label": "Copy error" } });
       setIcon(copy, "copy");
-      copy.addEventListener("click", () => void copyToClipboard(`${failure.path}\n${failure.error}`, "Error copied."));
+      copy.addEventListener("click", () => void copyToClipboard(`${failure.path}\n${failure.error}`, "Error copied. It contains the name of your note."));
       const remove = actions.createEl("button", { attr: { "aria-label": "Remove from list" } });
       setIcon(remove, "x");
       remove.addEventListener("click", () => {
@@ -759,6 +771,41 @@ export function confirmDangerAction(app: App, title: string, message: string, ct
     new Setting(modal.contentEl)
       .addButton((button) => button.setButtonText(cta).setWarning().onClick(() => finish(true)))
       .addButton((button) => button.setButtonText("Cancel").onClick(() => finish(false)));
+  });
+}
+
+export type DisconnectChoice = "everywhere" | "device";
+
+export function chooseDisconnect(app: App): Promise<DisconnectChoice | null> {
+  return decisionModal<DisconnectChoice | null>(app, null, (modal, finish) => {
+    modal.titleEl.setText("Disconnect Google Drive?");
+    intro(modal.contentEl, "Syncing stops on this device. Your notes and the copy in Google Drive are not touched, and you can connect again at any time.");
+    new Setting(modal.contentEl)
+      .setName("Remove the access at Google")
+      .setDesc("The sign-in stops working everywhere. Your other devices have to sign in again. Choose this if a device or a sign-in code got into the wrong hands.")
+      .addButton((button) => button.setButtonText("Remove access").setWarning().onClick(() => finish("everywhere")));
+    new Setting(modal.contentEl)
+      .setName("Only this device")
+      .setDesc("The sign-in is deleted here. Your other devices keep syncing.")
+      .addButton((button) => button.setButtonText("Disconnect here").onClick(() => finish("device")));
+    new Setting(modal.contentEl).addButton((button) => button.setButtonText("Cancel").onClick(() => finish(null)));
+  });
+}
+
+/** Last look before a sign-in code connects this vault to a Google account. */
+export function confirmAuthImport(app: App, account: string, current?: string): Promise<boolean> {
+  return decisionModal(app, false, (modal, finish) => {
+    const replaces = current !== undefined && current !== account;
+    modal.titleEl.setText(replaces ? "Switch to another Google account?" : "Connect this Google account?");
+    const warning = modal.contentEl.createDiv("dvs-callout is-warning");
+    setIcon(warning.createSpan("dvs-callout-icon"), "shield-alert");
+    const text = warning.createDiv();
+    text.createEl("p", { text: `This code signs in to: ${account}` });
+    if (replaces) text.createEl("p", { text: `Now connected: ${current}` });
+    text.createEl("p", { text: "Your notes will be stored in the Google Drive of this account. Continue only if it is yours and you created the code yourself." });
+    new Setting(modal.contentEl)
+      .addButton((button) => button.setButtonText("Yes, it is my account").setWarning().onClick(() => finish(true)))
+      .addButton((button) => button.setButtonText("Cancel").setCta().onClick(() => finish(false)));
   });
 }
 
@@ -874,7 +921,6 @@ export function showRemoteDeleteConflictModal(app: App, path: string, deviceName
 // ---------------------------------------------------------------------------
 
 export class AuthExportModal extends Modal {
-  private usePassword = true;
   private password = "";
   private confirmPassword = "";
   private qrEl!: HTMLElement;
@@ -893,33 +939,21 @@ export class AuthExportModal extends Modal {
     intro(contentEl, "Scan this QR code with the camera of the other device, with Obsidian and this plugin installed. It signs that device in to the same Google account without repeating the setup.");
     const warning = contentEl.createDiv("dvs-callout is-warning");
     setIcon(warning.createSpan("dvs-callout-icon"), "shield-alert");
-    warning.createDiv({ text: "The code contains your Google access — treat it like a password and don't share screenshots of it." });
+    warning.createDiv({ text: "The code contains your Google access: whoever has it and the password can read your synced notes. Never send both in the same chat, and never give them to another person — everyone needs their own Google sign-in." });
 
-    const passwordSetting = new Setting(contentEl)
+    new Setting(contentEl)
       .setName("Password")
+      .setDesc("You enter it once on the other device.")
       .addText((text) => {
         text.inputEl.type = "password";
-        text.setPlaceholder("Enter a password").onChange((value) => { this.password = value; });
+        text.setPlaceholder(`At least ${MIN_TRANSFER_PASSWORD} characters`).onChange((value) => { this.password = value; });
       });
-    const confirmSetting = new Setting(contentEl)
+    new Setting(contentEl)
       .setName("Repeat password")
       .addText((text) => {
         text.inputEl.type = "password";
         text.setPlaceholder("Repeat the password").onChange((value) => { this.confirmPassword = value; });
       });
-    new Setting(contentEl)
-      .setName("Protect with a password")
-      .setDesc("Recommended. The other device asks for this password before importing.")
-      .addToggle((toggle) => toggle.setValue(true).onChange((value) => {
-        this.usePassword = value;
-        passwordSetting.settingEl.toggleClass("dvs-hidden", !value);
-        confirmSetting.settingEl.toggleClass("dvs-hidden", !value);
-        this.qrEl.empty();
-        this.errorEl.setText("");
-      }));
-    contentEl.appendChild(passwordSetting.settingEl);
-    contentEl.appendChild(confirmSetting.settingEl);
-
     this.errorEl = contentEl.createEl("p", { cls: "dvs-error-text" });
     new Setting(contentEl).addButton((button) => {
       this.generateBtn = button.buttonEl;
@@ -930,30 +964,23 @@ export class AuthExportModal extends Modal {
 
   private async generate() {
     this.errorEl.setText("");
-    if (this.usePassword) {
-      if (!this.password) {
-        this.errorEl.setText("Enter a password.");
-        return;
-      }
-      if (this.password !== this.confirmPassword) {
-        this.errorEl.setText("The passwords do not match.");
-        return;
-      }
+    if (this.password.length < MIN_TRANSFER_PASSWORD) {
+      this.errorEl.setText(`Use a password of at least ${MIN_TRANSFER_PASSWORD} characters.`);
+      return;
+    }
+    if (this.password !== this.confirmPassword) {
+      this.errorEl.setText("The passwords do not match.");
+      return;
     }
     this.generateBtn.disabled = true;
     this.generateBtn.textContent = "Generating…";
     try {
-      const payload: AuthTransferPayload = this.usePassword
-        ? await encryptAuth(this.auth, this.password)
-        : { v: 1, encrypted: false, auth: this.auth };
-      const link = buildTransferUrl(payload);
+      const link = buildTransferUrl(await encryptAuth(this.auth, this.password));
       const qrDataUrl = await generateQRCodeDataUrl(link);
       this.qrEl.empty();
       this.qrEl.createEl("img", { attr: { alt: "QR code for signing in on another device", src: qrDataUrl }, cls: "dvs-qr" });
       this.qrEl.createEl("p", {
-        text: this.usePassword
-          ? "Scan it on the other device — you will be asked for the password."
-          : "Not password-protected: scan it right away and close this window.",
+        text: "Scan it on the other device — you will be asked for the password. The other device needs the same plugin version or a newer one.",
         cls: "dvs-muted"
       });
       this.qrEl.createEl("p", {
@@ -977,23 +1004,16 @@ export class AuthExportModal extends Modal {
 async function copySignInLink(link: string) {
   try {
     await navigator.clipboard.writeText(link);
-    new Notice("Sign-in link copied. It contains your Google access — delete the message after use.");
+    new Notice("Sign-in link copied. Send the password separately, and delete the message after use.");
   } catch {
     new Notice("Could not copy the link.");
   }
 }
 
-export function showAuthImportModal(app: App, payload: AuthTransferPayload): Promise<StoredAuth | null> {
+export function showAuthImportModal(app: App, payload: EncryptedPayload): Promise<StoredAuth | null> {
   return decisionModal<StoredAuth | null>(app, null, (modal, finish) => {
     modal.titleEl.setText("Sign in with a code from another device");
-    if (!payload.encrypted) {
-      intro(modal.contentEl, "This QR code signs this device in to Google Drive with the account used on your other device.");
-      new Setting(modal.contentEl)
-        .addButton((button) => button.setButtonText("Sign in").setCta().onClick(() => finish(payload.auth)))
-        .addButton((button) => button.setButtonText("Cancel").onClick(() => finish(null)));
-      return;
-    }
-    intro(modal.contentEl, "This QR code is password-protected. Enter the password you chose on the other device.");
+    intro(modal.contentEl, "Enter the password you chose on the other device. If you did not create this code yourself, press Cancel.");
     let password = "";
     const errorEl = modal.contentEl.createEl("p", { cls: "dvs-error-text" });
     let importBtn!: HTMLButtonElement;

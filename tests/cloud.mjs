@@ -220,7 +220,8 @@ export function device(cloud, name, initial = {}, options = {}) {
     put(path, content);
     if (options.times?.has(path)) files.get(path).file.stat.mtime = options.times.get(path);
   }
-  const hidden = (path) => path.split("/").some((part) => part.startsWith("."));
+  // Some plugins make Obsidian list hidden files and folders like normal ones.
+  const hidden = (path) => !options.listHidden && path.split("/").some((part) => part.startsWith("."));
   const create = async (path, content) => {
     if (find(files, path) !== undefined) throw new Error("File already exists.");
     const parent = path.split("/").slice(0, -1).join("/");

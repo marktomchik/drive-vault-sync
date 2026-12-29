@@ -1,11 +1,12 @@
 import type { Server } from "http";
-import { Notice, Platform, Plugin, RequestUrlParam, RequestUrlResponse } from "obsidian";
+import { Platform, Plugin, RequestUrlParam, RequestUrlResponse } from "obsidian";
 import { formatRequestError, isDnsResolutionError, requestGoogleUrl } from "./googleRequest";
 import { DRIVE_SCOPE, FULL_DRIVE_SCOPE, PluginData, StoredAuth } from "./types";
 import { sleep } from "./utils";
 
 const DEVICE_ENDPOINT = "https://oauth2.googleapis.com/device/code";
 const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
+const REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke";
 const AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
 const BROWSER_SIGN_IN_TIMEOUT_MS = 5 * 60 * 1000;
 const DRIVE_ABOUT_ENDPOINT = "https://www.googleapis.com/drive/v3/about?fields=user";
@@ -182,6 +183,16 @@ function nodeHttp(): NodeHttp | undefined {
   }
 }
 
+/** The query of a request for exactly `/`, or undefined when the address makes no sense. */
+function redirectParams(address: string | undefined, base: string): URLSearchParams | undefined {
+  if (!address?.startsWith("/?")) return undefined;
+  try {
+    return new URL(address, base).searchParams;
+  } catch {
+    return undefined;
+  }
+}
+
 function base64Url(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -211,6 +222,8 @@ const REFRESH_RETRY_DELAY_MS = 2000;
 export class GoogleAuth {
   private auth?: StoredAuth;
   private refreshing?: Promise<void>;
+  /** Awaited before a new sign-in replaces the current one, so the account never changes in the middle of a sync. */
+  beforeReplace?: () => Promise<void>;
 
   constructor(
     private plugin: Plugin,
@@ -258,8 +271,9 @@ export class GoogleAuth {
   /**
    * Signs in through the system browser with a "Desktop app" OAuth client: a one-time local web
    * server receives Google's redirect, and PKCE plus `state` tie the answer to this request.
+   * Only full access lets the plugin see files that other apps put into the vault folder.
    */
-  async startBrowserFlow(): Promise<BrowserFlowSession> {
+  async startBrowserFlow(fullAccess = false): Promise<BrowserFlowSession> {
     const clientId = this.getDesktopClientId().trim();
     const clientSecret = this.getDesktopClientSecret().trim();
     if (!clientId || !clientSecret) throw new Error("Add the Desktop app client ID and secret in the Drive Vault Sync settings first.");
@@ -273,6 +287,7 @@ export class GoogleAuth {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", () => resolve());
     });
+    server.on("error", (error) => fail(error));
     const address = server.address();
     const redirectUri = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
 
@@ -295,20 +310,22 @@ export class GoogleAuth {
       };
       const timeout = window.setTimeout(() => fail(new Error("Google sign-in timed out. Try again.")), BROWSER_SIGN_IN_TIMEOUT_MS);
       server.on("request", (request, response) => {
-        const url = new URL(request.url ?? "/", redirectUri);
-        if (url.pathname !== "/") {
-          response.writeHead(404);
+        // Any page or program on this computer can call this address. Only an answer with our `state` is Google's;
+        // everything else is turned away without ending the sign-in.
+        const params = redirectParams(request.url, redirectUri);
+        if (request.method !== "GET" || params?.get("state") !== state) {
+          response.writeHead(404, { Connection: "close" });
           response.end();
           return;
         }
-        const code = url.searchParams.get("code");
-        const error = url.searchParams.get("error");
-        const ok = !error && code && url.searchParams.get("state") === state;
-        response.writeHead(ok ? 200 : 400, { "Content-Type": "text/html; charset=utf-8" });
+        const code = params.get("code");
+        const error = params.get("error");
+        const ok = !error && !!code;
+        response.writeHead(ok ? 200 : 400, { "Content-Type": "text/html; charset=utf-8", Connection: "close" });
         response.end(ok ? SIGNED_IN_PAGE : SIGN_IN_FAILED_PAGE);
         if (settled) return;
         if (error === "access_denied") return fail(new Error("Google authorization was denied."));
-        if (!ok || !code) return fail(new Error(error ? `Google sign-in failed: ${error}` : "Google sign-in returned an unexpected answer."));
+        if (error || !code) return fail(new Error(error ? `Google sign-in failed: ${error.slice(0, 100)}` : "Google sign-in returned an unexpected answer."));
         settled = true;
         window.clearTimeout(timeout);
         closeServer();
@@ -319,7 +336,7 @@ export class GoogleAuth {
       client_id: clientId,
       redirect_uri: redirectUri,
       response_type: "code",
-      scope: FULL_DRIVE_SCOPE,
+      scope: fullAccess ? FULL_DRIVE_SCOPE : DRIVE_SCOPE,
       access_type: "offline",
       prompt: "consent",
       code_challenge: challenge,
@@ -358,18 +375,7 @@ export class GoogleAuth {
     if (response.status < 200 || response.status >= 300 || !body.access_token) {
       throw new Error(this.formatTokenError(body, response.status));
     }
-    const auth: StoredAuth = {
-      access_token: body.access_token,
-      refresh_token: body.refresh_token,
-      expires_at: Date.now() + Math.max(0, body.expires_in ?? 3600) * 1000,
-      scope: body.scope,
-      token_type: body.token_type,
-      client_id: clientId,
-      client_secret: clientSecret
-    };
-    this.auth = auth;
-    await this.savePluginData({ auth });
-    return auth;
+    return this.storeNewSignIn(body, body.access_token, clientId, clientSecret);
   }
 
   async getValidAccessToken(): Promise<string> {
@@ -387,9 +393,47 @@ export class GoogleAuth {
     return this.auth.access_token;
   }
 
-  async disconnect() {
-    this.auth = undefined;
-    await this.savePluginData({ auth: undefined });
+  private async storeNewSignIn(body: TokenResponse, accessToken: string, clientId: string, clientSecret: string): Promise<StoredAuth> {
+    const scopes = (body.scope ?? "").split(/\s+/);
+    if (!scopes.includes(DRIVE_SCOPE) && !scopes.includes(FULL_DRIVE_SCOPE)) {
+      throw new Error("Google did not allow access to Google Drive. Sign in again and leave the Google Drive permission ticked.");
+    }
+    const auth: StoredAuth = {
+      access_token: accessToken,
+      refresh_token: body.refresh_token,
+      expires_at: Date.now() + Math.max(0, body.expires_in ?? 3600) * 1000,
+      scope: body.scope,
+      token_type: body.token_type,
+      client_id: clientId,
+      client_secret: clientSecret
+    };
+    await this.beforeReplace?.();
+    this.auth = auth;
+    await this.savePluginData({ auth });
+    return auth;
+  }
+
+  /**
+   * Cancels the access at Google. It ends for every device that uses the same Google Cloud project.
+   * False when Google could not confirm it.
+   */
+  async revoke(): Promise<boolean> {
+    const token = this.auth?.refresh_token ?? this.auth?.access_token;
+    if (!token) return true;
+    try {
+      const response = await requestGoogleUrl({
+        url: REVOKE_ENDPOINT,
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token }).toString(),
+        throw: false
+      });
+      if (response.status >= 200 && response.status < 300) return true;
+      // Google no longer knows the token: there is nothing left to cancel.
+      return (response.json as TokenResponse | undefined)?.error === "invalid_token";
+    } catch {
+      return false;
+    }
   }
 
   async getAccountLabel(): Promise<string | undefined> {
@@ -435,18 +479,7 @@ export class GoogleAuth {
       }, "oauth2.googleapis.com");
       const body = response.json as TokenResponse;
       if (response.status >= 200 && response.status < 300 && body.access_token) {
-        const auth: StoredAuth = {
-          access_token: body.access_token,
-          refresh_token: body.refresh_token,
-          expires_at: Date.now() + Math.max(0, body.expires_in ?? 3600) * 1000,
-          scope: body.scope,
-          token_type: body.token_type,
-          client_id: clientId,
-          client_secret: clientSecret
-        };
-        this.auth = auth;
-        await this.savePluginData({ auth });
-        return auth;
+        return this.storeNewSignIn(body, body.access_token, clientId, clientSecret);
       }
       if (body.error === "authorization_pending") continue;
       if (body.error === "slow_down") {
@@ -514,7 +547,6 @@ export class GoogleAuth {
       if (body.error && FATAL_TOKEN_ERRORS.has(body.error)) {
         // Only definitive OAuth rejections disconnect the account.
         await this.markDisconnected();
-        new Notice("Google Drive session expired. Please reconnect.");
         throw new Error(this.formatTokenError(body, response.status));
       }
       lastError = this.formatTokenError(body, response.status);

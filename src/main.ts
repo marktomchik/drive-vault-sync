@@ -19,14 +19,17 @@ import {
   SyncFailuresModal,
   SyncLogModal,
   SyncProgressModal,
+  chooseDisconnect,
   chooseInitialSyncDirection,
   chooseLocalFilesToKeep,
   chooseRemoteCleanupCandidates,
+  confirmAuthImport,
   confirmDangerAction,
   confirmResetIndex,
   isDecisionModalOpen,
   showAuthImportModal
 } from "./modals";
+import { redactReport } from "./logPrivacy";
 import { OfflineSyncQueue } from "./offlineQueue";
 import { STAGE_LABELS, progressPercent } from "./progress";
 import { GoogleDriveProvider } from "./provider";
@@ -50,7 +53,7 @@ import {
   SyncSummary,
   defaultIgnoredPaths
 } from "./types";
-import { createLogger, ensureFolder, ignoredPatternsFromSettings, isIgnored, sanitizeLogValue } from "./utils";
+import { createLogger, ensureFolder, ignoredPatternsFromSettings, isIgnored, sanitizeLogValue, sleep } from "./utils";
 
 const SYNC_LOG_PATH = ".sync/drive-vault-sync.log";
 const MAX_SYNC_LOG_BYTES = 512 * 1024;
@@ -127,16 +130,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
     await this.loadPluginData();
     this.ensureDeviceIdentity();
     this.queue.setConcurrency(this.settings.requestConcurrency);
-    this.auth = new GoogleAuth(
-      this,
-      () => this.settings.clientId,
-      () => this.settings.clientSecret,
-      () => this.settings.desktopClientId,
-      () => this.settings.desktopClientSecret,
-      (data) => this.savePluginData(data),
-      () => this.markDisconnected()
-    );
-    this.auth.setAuth(this.pluginData.auth);
+    this.createAuth();
     this.drive = new GoogleDriveClient(this.auth, this.queue);
     // A vault that already syncs with a folder someone shared keeps doing so; a new one never joins such a folder by name.
     this.drive.allowSharedRoot = () => Object.keys(this.pluginData.index ?? {}).length > 0;
@@ -235,6 +229,27 @@ export default class DriveVaultSyncPlugin extends Plugin {
     }
 
     this.app.workspace.onLayoutReady(() => void this.afterLayoutReady());
+  }
+
+  private createAuth() {
+    this.auth = this.newAuth((data) => this.savePluginData(data), async () => {
+      await this.markDisconnected();
+      new Notice("Google Drive session expired. Please reconnect.");
+    });
+    this.auth.beforeReplace = () => this.waitUntilIdle();
+    this.auth.setAuth(this.pluginData.auth);
+  }
+
+  private newAuth(save: (data: Partial<PluginData>) => Promise<void>, onRejected: () => Promise<void>): GoogleAuth {
+    return new GoogleAuth(
+      this,
+      () => this.settings.clientId,
+      () => this.settings.clientSecret,
+      () => this.settings.desktopClientId,
+      () => this.settings.desktopClientSecret,
+      save,
+      onRejected
+    );
   }
 
   private async afterLayoutReady() {
@@ -356,6 +371,10 @@ export default class DriveVaultSyncPlugin extends Plugin {
     for (const key of ["pluginStagingFolder", "stagedPluginIds", "autoInstallStagedPlugins"]) {
       delete (settings as unknown as Record<string, unknown>)[key];
     }
+    if (data && data.settings?.fullDriveAccess === undefined) {
+      // Up to 1.3.4 a "Desktop app" client always meant full access.
+      settings.fullDriveAccess = data.auth ? hasFullDriveScope(data.auth) : !!settings.desktopClientId;
+    }
     if (!settings.externalImportMigrated130) {
       if (data) settings.externalImportMode = "on";
       settings.externalImportMigrated130 = true;
@@ -471,12 +490,14 @@ export default class DriveVaultSyncPlugin extends Plugin {
   // Google account
   // -------------------------------------------------------------------------
 
-  async connectGoogleDrive() {
-    if (this.canConnectWithFullAccess()) {
-      const session = await this.auth.startBrowserFlow();
+  async connectGoogleDrive(fullAccess = this.settings.fullDriveAccess) {
+    if (this.canConnectInBrowser()) {
+      const session = await this.auth.startBrowserFlow(fullAccess);
       window.open(session.authUrl, "_blank");
       new BrowserFlowModal(this.app, session).open();
       await session.done;
+      this.settings.fullDriveAccess = this.hasFullDriveAccess();
+      await this.saveSettings();
     } else {
       const session = await this.auth.startDeviceFlow();
       const verificationUrl = session.device.verification_url_complete ?? session.device.verification_uri_complete;
@@ -494,7 +515,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
   }
 
   /** Browser sign-in is used whenever a "Desktop app" client is configured on a computer. */
-  canConnectWithFullAccess(): boolean {
+  canConnectInBrowser(): boolean {
     return canUseBrowserFlow() && !!this.settings.desktopClientId.trim() && !!this.settings.desktopClientSecret.trim();
   }
 
@@ -503,16 +524,15 @@ export default class DriveVaultSyncPlugin extends Plugin {
   }
 
   async disconnectGoogleDrive() {
-    const confirmed = await confirmDangerAction(
-      this.app,
-      "Disconnect Google Drive?",
-      "Syncing stops on this device. Your notes and the copy in Google Drive are not touched, and you can connect again at any time.",
-      "Disconnect"
-    );
-    if (!confirmed) return;
-    await this.auth.disconnect();
+    const choice = await chooseDisconnect(this.app);
+    if (!choice) return;
+    const revoked = choice === "device" || await this.auth.revoke();
     await this.markDisconnected();
-    new Notice("Google Drive disconnected.");
+    if (revoked) {
+      new Notice("Google Drive disconnected.");
+    } else {
+      new Notice("Disconnected here, but Google could not be reached, so the access itself still exists. Remove it at myaccount.google.com/connections.", 0);
+    }
     await this.setSyncStatus({ state: "disconnected" });
     this.onConnectionChange?.();
   }
@@ -523,7 +543,9 @@ export default class DriveVaultSyncPlugin extends Plugin {
       new Notice("Connect Google Drive first.");
       return;
     }
-    new AuthExportModal(this.app, auth).open();
+    // Sign-ins from 1.0.x do not name their OAuth client; the other device needs it to stay signed in.
+    const client = auth.client_id ? {} : { client_id: this.settings.clientId, client_secret: this.settings.clientSecret };
+    new AuthExportModal(this.app, { ...auth, ...client }).open();
   }
 
   async handleAuthImport(rawPayload: string) {
@@ -534,8 +556,25 @@ export default class DriveVaultSyncPlugin extends Plugin {
       new Notice("This QR code is not a valid sign-in code.");
       return;
     }
-    const auth = await showAuthImportModal(this.app, payload);
-    if (!auth) return;
+    if (!payload.encrypted) {
+      new Notice("This sign-in code has no password, so it is not accepted. Update the plugin on the other device and create a new code there.", 0);
+      return;
+    }
+    const imported = await showAuthImportModal(this.app, payload);
+    if (!imported) return;
+    // Anyone can make a sign-in link. Connecting to a stranger's Google Drive would send them the notes, so the
+    // account is looked up first and shown before anything is replaced.
+    const candidate = this.newAuth(async () => {}, async () => {});
+    candidate.setAuth(imported);
+    const account = await candidate.getAccountLabel();
+    const auth = candidate.getAuth();
+    if (!account || !auth) {
+      new Notice("Could not check which Google account this code belongs to, so nothing was changed. Check the internet connection, or create a new code on the other device.", 0);
+      return;
+    }
+    const current = this.getStoredAuth() ? this.accountLabel ?? await this.auth.getAccountLabel() ?? "another account" : undefined;
+    if (!(await confirmAuthImport(this.app, account, current))) return;
+    await this.waitUntilIdle();
     this.auth.setAuth(auth);
     await this.savePluginData({ auth });
     await this.refreshAccountLabel();
@@ -546,10 +585,16 @@ export default class DriveVaultSyncPlugin extends Plugin {
   }
 
   async markDisconnected() {
-    this.pluginData.auth = undefined;
     this.auth?.setAuth(undefined);
     this.accountLabel = undefined;
-    await this.savePluginData({ auth: undefined });
+    // Twice: each save keeps the previous file as data.json.bak, and that one still holds the sign-in.
+    await this.savePluginDataNow({ auth: undefined });
+    await this.savePluginDataNow({ auth: undefined });
+  }
+
+  /** The account must not change while a sync is moving files between it and the vault. */
+  private async waitUntilIdle(): Promise<void> {
+    while (this.isBusy()) await sleep(200);
   }
 
   private async refreshAccountLabel() {
@@ -586,7 +631,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
       void this.saveSettings();
     }
     new Notice(desktop
-      ? "Drive Vault Sync: notes that other apps add to the vault folder in Google Drive can't be seen with this sign-in (limited access). Open Settings → Drive Vault Sync and sign in through the browser with the “Desktop app” client to download them."
+      ? "Drive Vault Sync: notes that other apps add to the vault folder in Google Drive can't be seen with this sign-in (limited access). Open Settings → Drive Vault Sync and sign in through the browser with the “Desktop app” client and full access to download them."
       : "Drive Vault Sync: this phone uses limited Google access, so notes added by other apps arrive here after the computer imports them. To import them here too, sign in on the computer through the browser, then use “Sign in on another device”.", 20000);
   }
 
@@ -1375,7 +1420,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
   }
 
   openSyncLogModal() {
-    new SyncLogModal(this.app, () => this.buildSyncLogReport()).open();
+    new SyncLogModal(this.app, (withNames) => this.buildSyncLogReport(withNames)).open();
   }
 
   private handleProgressUpdate(state: SyncProgressState) {
@@ -1524,7 +1569,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
     this.requestStatusRefresh();
   }
 
-  private async buildSyncLogReport(): Promise<string> {
+  private async buildSyncLogReport(withNames: boolean): Promise<string> {
     const status = this.pluginData.syncStatus;
     const progress = this.syncEngine?.getProgress();
     const settings = this.settings;
@@ -1613,7 +1658,17 @@ export default class DriveVaultSyncPlugin extends Plugin {
     }
     const tail = logText.split(/\r?\n/).filter((line) => line.length > 0).slice(-200).join("\n");
     lines.push(tail || "(no activity logged yet)");
-    return lines.join("\n");
+    const report = lines.join("\n");
+    if (withNames) return report;
+    return redactReport(report, {
+      paths: [
+        ...this.app.vault.getFiles().map((file) => file.path),
+        ...Object.keys(this.pluginData.index ?? {}),
+        ...failures.map((failure) => failure.path),
+        ...(progress?.items.map((item) => item.path) ?? [])
+      ],
+      names: [this.getDeviceName(), this.accountLabel ?? "", settings.remoteFolderName === DEFAULT_SETTINGS.remoteFolderName ? "" : settings.remoteFolderName, this.app.vault.getName()]
+    });
   }
 
   private async appendSyncLog(message: string, details?: unknown): Promise<void> {
