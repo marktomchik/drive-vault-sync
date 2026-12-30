@@ -4,6 +4,7 @@ import test from "node:test";
 import { loadSource, shim } from "./source.mjs";
 
 globalThis.activeDocument ??= { visibilityState: "visible" };
+globalThis.navigator ??= {}; // Node 20, used by the release build, has none
 const { overallState, default: Plugin, ConnectionError } = await loadSource({ status: ["overallState"], main: ["default"], googleRequest: ["ConnectionError"] });
 const summary = (extra = {}) => ({ startedAt: 1, finishedAt: 2, uploads: 0, downloads: 0, localDeletes: 0, remoteDeletes: 0, conflicts: 0, errors: 0, ...extra });
 const state = (status, failures = 0) => overallState({ connected: true, syncing: false, firstSyncDone: true, failures, status: { state: "idle", lastFinishedAt: 2, lastSummary: summary(), ...status } });

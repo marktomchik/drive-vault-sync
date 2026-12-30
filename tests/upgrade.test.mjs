@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
+import { loadSource } from "./source.mjs";
 import { Cloud, MANIFEST, device, loadRelease, resetUi, settle, shim, toText, ui } from "./cloud.mjs";
 
 /** The restored source of release 1.3.4. */
@@ -12,11 +13,13 @@ const COMMIT = "4538bef";
 const directory = mkdtempSync(path.join(tmpdir(), "dvs-old-"));
 after(() => rmSync(directory, { recursive: true, force: true }));
 let old;
+let OldPlugin;
 try {
   const archive = execFileSync("git", ["archive", COMMIT, "src", "tsconfig.json"], { maxBuffer: 1e8, stdio: ["ignore", "pipe", "ignore"] });
   execFileSync("tar", ["-xf", "-"], { cwd: directory, input: archive });
   symlinkSync(path.resolve("node_modules"), path.join(directory, "node_modules"), "junction");
   old = await loadRelease(directory);
+  OldPlugin = (await loadSource({ main: ["default"] }, undefined, directory)).default;
 } catch (error) {
   // A shallow checkout has no history. Anything else is a real problem.
   if (!/git archive/.test(error.message)) throw error;
@@ -150,4 +153,73 @@ test("backups made by 1.3.4 can be restored", options, async () => {
     delete after[name];
   }
   assert.deepEqual(after, before);
+});
+
+test("going back to 1.3.4 keeps every note and goes on syncing", options, async () => {
+  const { A, B } = await oldPair(Object.fromEntries(Object.entries(FILES).filter(([name]) => !DAMAGED.includes(name))));
+  const [newA, newB] = [A.install(), B.install()];
+  newA.put("plain.md", "base\nfrom the new version\n");
+  newA.put("Папка/Нова.md", "нова\n");
+  newB.remove("crlf.md");
+  await settle(newA, newB);
+  const [backA, backB] = [newA.install(old), newB.install(old)];
+  const before = contents(backA);
+  for (const item of [backA, backB]) {
+    const summary = await item.sync();
+    assert.deepEqual([summary.uploads, summary.downloads, summary.localDeletes, summary.remoteDeletes, summary.conflicts], [0, 0, 0, 0, 0]);
+  }
+  assert.deepEqual(contents(backA), before);
+  assert.deepEqual(contents(backB), before);
+  backA.put("plain.md", "base\nfrom the new version\nafter going back\n");
+  backB.remove("empty.md");
+  await settle(backA, backB);
+  assert.equal(backB.get("plain.md"), "base\nfrom the new version\nafter going back\n");
+  assert.equal(backA.get("empty.md"), undefined);
+  assert.deepEqual(ui.asked, []);
+  // And forward again.
+  const [againA, againB] = [backA.install(), backB.install()];
+  await settle(againA, againB);
+  assert.deepEqual(contents(againA), contents(againB));
+  assert.deepEqual(contents(againA), contents(backA));
+});
+
+test("the sign-in, settings and sync state in data.json survive the update and the way back", options, async () => {
+  const { default: NewPlugin } = await loadSource({ main: ["default"] });
+  const folder = ".obsidian/plugins/drive-vault-sync";
+  const files = {
+    [`${folder}/data.json`]: JSON.stringify({
+      auth: { access_token: "a", refresh_token: "r", expires_at: 1, scope: "https://www.googleapis.com/auth/drive.file" },
+      index: { "n.md": { path: "n.md", lastSyncedHash: "h", lastSyncedAt: 1, deleted: false, baseSnapshot: "text", lastSyncedRemoteId: "id" } },
+      localManifest: { version: 1, deviceId: "device", updatedAt: 1, records: { "n.md": { path: "n.md", lastKnownLocalHash: "h" } } },
+      vaultId: "vault", deviceId: "device", initialSyncCompleted: true, syncFailures: [], offlineQueue: [],
+      settings: { deviceName: "PC", clientId: "id", clientSecret: "secret", remoteFolderName: "Mine", ignoredPaths: "Private/", externalImportMode: "on", externalImportMigrated130: true, externalTrashOriginals: true, conflictPolicy: "keep-both" }
+    })
+  };
+  const start = async (Plugin) => {
+    const plugin = Object.create(Plugin.prototype);
+    const adapter = {
+      exists: async (name) => name in files,
+      read: async (name) => files[name],
+      write: async (name, text) => { files[name] = text; },
+      remove: async (name) => { delete files[name]; },
+      rename: async (from, to) => { files[to] = files[from]; delete files[from]; }
+    };
+    Object.assign(plugin, {
+      app: { vault: { configDir: ".obsidian", adapter } }, manifest: { id: "drive-vault-sync", dir: folder },
+      cachedRawData: null, dataLoadFailed: false, dataWriteChain: Promise.resolve(), log: () => {}, appendSyncLog: async () => {}
+    });
+    await plugin.loadSettings();
+    await plugin.loadPluginData();
+    return plugin;
+  };
+  const kept = ({ pluginData, settings }) => structuredClone({
+    auth: pluginData.auth, index: pluginData.index, records: pluginData.localManifest.records, vaultId: pluginData.vaultId, deviceId: pluginData.deviceId,
+    done: pluginData.initialSyncCompleted, settings: Object.fromEntries(["deviceName", "clientId", "clientSecret", "remoteFolderName", "ignoredPaths", "externalImportMode", "externalTrashOriginals", "conflictPolicy"].map((key) => [key, settings[key]]))
+  });
+  const before = kept(await start(OldPlugin));
+  for (const Plugin of [NewPlugin, OldPlugin, NewPlugin]) {
+    const plugin = await start(Plugin);
+    assert.deepEqual(kept(plugin), before);
+    await plugin.savePluginData({});
+  }
 });
