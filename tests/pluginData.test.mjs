@@ -6,15 +6,15 @@ import { loadSource, shim } from "./source.mjs";
 const { default: Plugin } = await loadSource({ main: ["default"] });
 const DATA = ".obsidian/plugins/drive-vault-sync/data.json";
 
-async function start(files) {
+async function start(files, calls = []) {
   shim.notices.length = 0;
   const plugin = Object.create(Plugin.prototype);
   const adapter = {
     exists: async (path) => path in files,
     read: async (path) => files[path],
-    write: async (path, text) => { files[path] = text; },
+    write: async (path, text) => { calls.push(`write ${path.slice(DATA.length)}`); files[path] = text; },
     remove: async (path) => { if (!(path in files)) throw new Error("ENOENT"); delete files[path]; },
-    rename: async (from, to) => { files[to] = files[from]; delete files[from]; }
+    rename: async (from, to) => { if (to in files) throw new Error("Destination file already exists!"); files[to] = files[from]; delete files[from]; }
   };
   Object.assign(plugin, {
     app: { vault: { configDir: ".obsidian", adapter } }, manifest: { id: "drive-vault-sync", dir: ".obsidian/plugins/drive-vault-sync" },
@@ -74,4 +74,76 @@ test("without any readable copy syncing stops and the file is not overwritten", 
   await assert.rejects(async () => plugin.resetLocalFromCloud([]), /unreadable/);
   await plugin.savePluginDataNow({ vaultId: "x" });
   assert.equal(files[DATA], "damaged");
+});
+
+test("a save writes the state once, and the previous one stays as the backup", async () => {
+  const files = { [DATA]: saved() };
+  const calls = [];
+  const plugin = await start(files, calls);
+  await plugin.savePluginDataNow({ vaultId: "v2" });
+  await plugin.savePluginDataNow({ vaultId: "v3" });
+  assert.deepEqual(calls, ["write .tmp", "write .tmp"]);
+  assert.deepEqual(Object.keys(files).sort(), [DATA, `${DATA}.bak`]);
+  assert.equal(JSON.parse(files[DATA]).vaultId, "v3");
+  assert.equal(JSON.parse(files[`${DATA}.bak`]).vaultId, "v2");
+  assert.equal(JSON.parse(files[DATA]).index["n.md"].lastSyncedHash, "h");
+});
+
+test("a damaged data.json never replaces the good backup", async () => {
+  const files = { [DATA]: "{\"auth\":", [`${DATA}.bak`]: saved({ vaultId: "good" }) };
+  const plugin = await start(files);
+  await plugin.savePluginDataNow({ vaultId: "next" });
+  assert.equal(JSON.parse(files[`${DATA}.bak`]).vaultId, "good");
+  assert.equal(JSON.parse(files[DATA]).vaultId, "next");
+});
+
+test("a save interrupted at any step leaves a readable state", async () => {
+  for (const failing of ["write", "remove", "rename"]) {
+    for (let step = 1; step <= 2; step++) {
+      const files = { [DATA]: saved(), [`${DATA}.bak`]: saved({ vaultId: "older" }) };
+      const plugin = await start(files);
+      const { adapter } = plugin.app.vault;
+      let count = 0;
+      let dead = false;
+      for (const name of ["write", "remove", "rename"]) {
+        const run = adapter[name];
+        adapter[name] = async (...args) => {
+          if (dead || (name === failing && ++count === step)) { dead = true; throw new Error("power off"); }
+          return run(...args);
+        };
+      }
+      plugin.saveData = async () => { throw new Error("power off"); };
+      await plugin.savePluginDataNow({ vaultId: "new" }).catch(() => undefined);
+      const again = await start(files);
+      assert.deepEqual(again.getStoredAuth(), { refreshToken: "token" }, `${failing} ${step}`);
+      assert.ok(["vault", "new"].includes(again.pluginData.vaultId), `${failing} ${step}: ${again.pluginData.vaultId}`);
+    }
+  }
+});
+
+test("the pieces of one sync reach the disk in a single write, and a sync without changes writes nothing", async () => {
+  const calls = [];
+  const files = { [DATA]: saved({ syncStatus: { state: "idle", lastFinishedAt: Date.now() } }) };
+  const plugin = await start(files, calls);
+  Object.assign(plugin, { updateStatusBar: () => {}, requestStatusRefresh: () => {} });
+  await plugin.setSyncStatus({ state: "syncing" });
+  await plugin.setSyncStatus({ state: "idle", lastFinishedAt: Date.now() });
+  assert.deepEqual(calls, []);
+  plugin.stagePluginData({ index: {} });
+  plugin.stagePluginData({ pendingWrites: {} });
+  await plugin.setSyncStatus({ state: "idle", lastFinishedAt: Date.now() });
+  assert.deepEqual(calls, ["write .tmp"]);
+  assert.deepEqual(JSON.parse(files[DATA]).index, {});
+  await plugin.setSyncStatus({ state: "error", lastError: "x" });
+  assert.equal(calls.length, 2, "a new error is remembered");
+});
+
+test("after the plugin is turned off it writes nothing over the next one's data", async () => {
+  const calls = [];
+  const plugin = await start({ [DATA]: saved() }, calls);
+  plugin.unloaded = true;
+  await assert.rejects(plugin.savePluginDataNow({ vaultId: "late" }), /turned off/);
+  plugin.stagePluginData({ vaultId: "late" });
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.deepEqual(calls, []);
 });

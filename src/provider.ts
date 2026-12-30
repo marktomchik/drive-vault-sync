@@ -1,4 +1,4 @@
-import { GoogleDriveClient } from "./drive";
+import { GoogleDriveClient, manifestMarker } from "./drive";
 import { googleErrorKind } from "./googleRequest";
 import { LocalFile, ManifestSaveResult, RemoteChange, RemoteFile, RemoteFileMeta, RemoteMetadata, RemoteState } from "./types";
 import { contentFor, isLikelyText, sha256Hex } from "./utils";
@@ -121,11 +121,21 @@ export class GoogleDriveProvider implements SyncProvider {
     throw new Error(t("theDownloadWasDamagedOnThe"));
   }
 
+  /** Changes whenever any device saves the index; compared with GoogleDriveClient.getManifestMarker. */
+  marker(): string | undefined {
+    return this.state?.manifestFileId && manifestMarker(this.state.manifestFileId, this.state.manifestRevision);
+  }
+
   private async downloadIndexedRevision(entry: RemoteFileMeta): Promise<ArrayBuffer | undefined> {
-    if (!entry.revision) return undefined;
+    return this.downloadVersion(entry.driveFileId, entry.revision, entry.hash, entry.size);
+  }
+
+  /** An earlier version of a file, if Drive still has it and it is exactly the expected one. */
+  async downloadVersion(fileId: string, revision: string | undefined, hash: string, size?: number): Promise<ArrayBuffer | undefined> {
+    if (!revision) return undefined;
     try {
-      const data = await this.drive.downloadRevision(entry.driveFileId, entry.revision, entry.size);
-      return await sha256Hex(data) === entry.hash ? data : undefined;
+      const data = await this.drive.downloadRevision(fileId, revision, size);
+      return await sha256Hex(data) === hash ? data : undefined;
     } catch (error) {
       if (googleErrorKind(error) === "missing" || googleErrorKind(error) === "access") return undefined;
       throw error;

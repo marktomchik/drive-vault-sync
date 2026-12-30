@@ -51,7 +51,7 @@ The plugin now syncs a few seconds after you stop typing, when Obsidian starts, 
 
 - Obsidian runs only while it is open, so the plugin can't sync in the background. It sends pending edits when you leave the app (the system may interrupt this) and checks for changes when you return.
 - Keep Obsidian open with the screen on during the first sync of a large vault.
-- Every changed file is read into memory to be hashed and transferred, so very large files (videos, for example) can crash Obsidian on a phone. Add them under *Excluded paths* on that device.
+- Every changed file is read into memory to be transferred. So that Obsidian does not crash, phones and tablets skip new or changed files over 100 MB and list them as not synced. The files stay where they are and are never treated as deleted. Sync them on a computer, or add them under *Excluded paths* on that device to hide the message.
 
 ## How your data is stored
 

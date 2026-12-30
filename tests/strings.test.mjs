@@ -10,7 +10,7 @@ const { t, explainError, ConnectionError, GoogleApiError, isNetworkError, google
   strings: ["t"], errors: ["explainError"], googleRequest: ["ConnectionError", "GoogleApiError", "isNetworkError", "googleApiError"], logPrivacy: ["redactReport"]
 });
 const files = readdirSync("src").filter((name) => name !== "strings.ts").map((name) => [name, readFileSync(`src/${name}`, "utf8")]);
-const table = readFileSync("src/strings.ts", "utf8");
+const table = readFileSync("src/strings.ts", "utf8").replace(/\r\n/g, "\n");
 const entries = [...table.matchAll(/^ {2}(\w+): \[\n {4}("(?:[^"\\]|\\.)*"),\n {4}("(?:[^"\\]|\\.)*")\n {2}\]/gm)].map(([, key, en, uk]) => [key, JSON.parse(en), JSON.parse(uk)]);
 
 test("both languages use the same values, with the right number of word forms", () => {

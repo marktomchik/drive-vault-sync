@@ -32,6 +32,7 @@ import {
   isDecisionModalOpen,
   showAuthImportModal
 } from "./modals";
+import { trimSnapshots } from "./localManifest";
 import { redactReport } from "./logPrivacy";
 import { OfflineSyncQueue } from "./offlineQueue";
 import { STAGE_LABELS, progressPercent } from "./progress";
@@ -52,19 +53,25 @@ import {
   StoredAuth,
   StoredPluginData,
   SyncFailureEntry,
-  SyncIndexEntry,
   SyncProgressState,
   SyncStatus,
   SyncSummary,
   defaultIgnoredPaths
 } from "./types";
-import { createLogger, ensureFolder, ignoredPatternsFromSettings, isIgnored, sanitizeLogValue, sleep } from "./utils";
+import { byteSize, createLogger, ensureFolder, ignoreMatcherFor, sanitizeLogValue, sleep, stringifyEntries } from "./utils";
 import { t } from "./strings";
 
 const SYNC_LOG_PATH = ".sync/drive-vault-sync.log";
 const MAX_SYNC_LOG_BYTES = 512 * 1024;
 const STARTUP_SYNC_DELAY_MS = 2500;
 const MOBILE_SCAN_CONCURRENCY = 2;
+const MOBILE_TRANSFER_CONCURRENCY = 2;
+/** A file is held in memory while it is transferred, partly more than once; above this phones start closing Obsidian. */
+const MOBILE_MAX_FILE_BYTES = 100 * 1024 * 1024;
+/** Without anything else to save, the time of the last sync is written this often. */
+const STATUS_SAVE_INTERVAL_MS = 60 * 60 * 1000;
+/** Some systems wrongly report “no network”, so the cloud is still checked now and then. */
+const OFFLINE_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 const RESUME_CHECK_MIN_INTERVAL_MS = 15000;
 /** Vault events for files the sync itself just wrote are ignored for this long after a sync. */
 const OWN_WRITE_GRACE_MS = 5000;
@@ -123,14 +130,23 @@ export default class DriveVaultSyncPlugin extends Plugin {
   private log = createLogger(() => this.settings.debugMode);
   private logSessionId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   private lastCloudWatchSkipLogAt = 0;
-  private logCache?: string;
+  private logSize?: number;
+  private logWrites: Promise<void> = Promise.resolve();
   private pendingLogLines: string[] = [];
   private logFlushTimer?: number;
-  private dataFlushTimer?: number;
-  private pendingDataFlush?: Promise<void>;
+  private scheduledSave?: { promise: Promise<void>; timer: number; settle: (run: Promise<void>) => void };
   private dataWriteChain: Promise<void> = Promise.resolve();
   private cachedRawData: StoredPluginData | null = null;
   private dataLoadFailed = false;
+  /** data.json was read or written successfully, so it may become the backup. */
+  private dataFileIsGood = false;
+  private savedStatus = "";
+  private savedStatusAt = 0;
+  /** After this the files belong to the next plugin instance (an update starts it right away). */
+  private unloaded = false;
+  private startupTimer?: number;
+  private lastOfflineCheckAt = 0;
+  private shownStatus = "";
   private importedFromLegacy = false;
   private statusRefreshQueued = false;
 
@@ -152,10 +168,13 @@ export default class DriveVaultSyncPlugin extends Plugin {
     );
     this.offlineQueue = new OfflineSyncQueue(
       () => this.pluginData.offlineQueue ?? [],
-      async (offlineQueue) => this.savePluginData({ offlineQueue }),
+      async (offlineQueue) => this.stagePluginData({ offlineQueue }),
       () => this.getDeviceId()
     );
-    this.scanner = new LocalVaultScanner(this.app.vault, () => this.settings.ignoredPaths, Platform.isMobile ? MOBILE_SCAN_CONCURRENCY : undefined);
+    this.scanner = Platform.isMobile
+      ? new LocalVaultScanner(this.app.vault, () => this.settings.ignoredPaths, MOBILE_SCAN_CONCURRENCY, MOBILE_MAX_FILE_BYTES)
+      : new LocalVaultScanner(this.app.vault, () => this.settings.ignoredPaths);
+    if (Platform.isMobile) this.drive.maxDownloadBytes = MOBILE_MAX_FILE_BYTES;
     this.syncEngine = new SyncEngine({
       app: this.app,
       scanner: this.scanner,
@@ -165,20 +184,22 @@ export default class DriveVaultSyncPlugin extends Plugin {
       getRemoteFolderName: () => this.settings.remoteFolderName,
       getVaultId: () => this.getVaultId(),
       getCloudLink: () => this.pluginData.cloudLink,
-      setCloudLink: (cloudLink) => this.savePluginData({ cloudLink }),
+      setCloudLink: async (cloudLink) => this.stagePluginData({ cloudLink }),
       getPendingWrites: () => this.pluginData.pendingWrites ?? {},
-      setPendingWrites: (pendingWrites) => this.savePluginDataNow({ pendingWrites }),
+      setPendingWrites: async (pendingWrites, later) => (later ? this.stagePluginData({ pendingWrites }) : this.savePluginDataNow({ pendingWrites })),
+      isStopped: () => this.unloaded,
+      getTransferConcurrency: () => (Platform.isMobile ? Math.min(MOBILE_TRANSFER_CONCURRENCY, this.settings.requestConcurrency) : this.settings.requestConcurrency),
       getIndex: () => this.pluginData.index ?? {},
-      setIndex: async (index) => this.savePluginData({ index }),
+      setIndex: async (index) => this.stagePluginData({ index }),
       getLocalManifest: () => this.pluginData.localManifest,
-      setLocalManifest: async (localManifest) => this.savePluginData({ localManifest }),
+      setLocalManifest: async (localManifest) => this.stagePluginData({ localManifest }),
       getOfflineQueueItems: () => this.pluginData.offlineQueue ?? [],
       getMaxDeletionPercent: () => this.settings.maxDeletionPercent,
       getConflictPolicy: () => this.settings.conflictPolicy,
       getDeviceId: () => this.getDeviceId(),
       getDeviceName: () => this.getDeviceName(),
       getAppliedCommandIds: () => this.pluginData.appliedCommandIds ?? [],
-      setAppliedCommandIds: async (appliedCommandIds) => this.savePluginData({ appliedCommandIds }),
+      setAppliedCommandIds: async (appliedCommandIds) => this.stagePluginData({ appliedCommandIds }),
       getBackupEnabled: () => this.settings.backupEnabled,
       getBackupMode: () => this.settings.backupMode,
       getBackupIntervalMinutes: () => this.settings.backupIntervalMinutes,
@@ -198,11 +219,12 @@ export default class DriveVaultSyncPlugin extends Plugin {
       getExternalTrashOriginals: () => this.settings.externalTrashOriginals !== false,
       getExternalDedupe: () => this.settings.externalDedupe !== false,
       getExternalScanAt: () => this.pluginData.lastExternalScanAt,
-      setExternalScanAt: (lastExternalScanAt) => this.savePluginData({ lastExternalScanAt }),
+      // Written with the next save; after a restart an older time only means that a little more is looked through.
+      setExternalScanAt: async (lastExternalScanAt) => { this.pluginData = { ...this.pluginData, lastExternalScanAt }; },
       shouldFullScanExternal: (manual) => this.shouldFullScanExternal(manual),
-      setExternalFullScanAt: (lastExternalFullScanAt) => this.savePluginData({ lastExternalFullScanAt }),
+      setExternalFullScanAt: async (lastExternalFullScanAt) => this.stagePluginData({ lastExternalFullScanAt }),
       getExternalAdopted: () => this.pluginData.externalAdopted ?? {},
-      addExternalAdopted: (entries) => this.savePluginData({ externalAdopted: { ...(this.pluginData.externalAdopted ?? {}), ...entries } }),
+      addExternalAdopted: (entries) => this.savePluginDataNow({ externalAdopted: { ...(this.pluginData.externalAdopted ?? {}), ...entries } }),
       consumeExternalLargeImportApproval: () => {
         const approved = this.externalLargeImportApproved;
         this.externalLargeImportApproved = false;
@@ -221,8 +243,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
 
     this.addSettingTab(new DriveVaultSyncSettingTab(this.app, this));
     this.registerCommands();
-    this.registerVaultEvents();
-    this.registerMobileLifecycle();
+    this.registerLifecycle();
     this.statusBarEl = this.addStatusBarItem();
     this.statusBarEl.addClass("dvs-status-bar");
     this.statusBarEl.setAttribute("aria-label-position", "top");
@@ -262,14 +283,17 @@ export default class DriveVaultSyncPlugin extends Plugin {
   }
 
   private async afterLayoutReady() {
+    if (this.unloaded) return;
+    // Only now: while a vault is opened, Obsidian reports every file as created.
+    this.registerVaultEvents();
     if (this.isNewInstall) this.openSetupWizard();
     void this.refreshAccountLabel();
     if (this.settings.syncOnStartup && this.getStoredAuth() && this.isInitialSyncCompleted()) {
       await this.appendSyncLog("startup-sync-scheduled", { delayMs: STARTUP_SYNC_DELAY_MS });
-      window.setTimeout(() => void this.safeStartupSync(), STARTUP_SYNC_DELAY_MS);
+      if (this.unloaded) return;
+      this.startupTimer = window.setTimeout(() => void this.safeStartupSync(), STARTUP_SYNC_DELAY_MS);
     } else {
       this.normalUploadUnlocked = true;
-      await this.rememberCurrentRemoteMarkers();
       this.configureTimers();
       await this.appendSyncLog("startup-sync-skipped", {
         syncOnStartup: this.settings.syncOnStartup,
@@ -280,6 +304,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
   }
 
   onunload() {
+    if (this.startupTimer !== undefined) window.clearTimeout(this.startupTimer);
     if (this.syncTimer !== undefined) window.clearInterval(this.syncTimer);
     if (this.cloudWatchTimer !== undefined) window.clearInterval(this.cloudWatchTimer);
     if (this.debounceTimer !== undefined) window.clearTimeout(this.debounceTimer);
@@ -289,10 +314,8 @@ export default class DriveVaultSyncPlugin extends Plugin {
       this.logFlushTimer = undefined;
       void this.flushSyncLog();
     }
-    if (this.dataFlushTimer !== undefined) {
-      window.clearTimeout(this.dataFlushTimer);
-      void this.flushPluginData();
-    }
+    if (this.scheduledSave) void this.flushPluginData().catch(() => undefined);
+    this.unloaded = true;
     this.progressModal?.close();
     this.setupWizard?.close();
     this.mobileProgressNotice?.hide();
@@ -337,6 +360,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
       const data = await parse(path);
       if (!data) continue;
       this.cachedRawData = data;
+      this.dataFileIsGood = path === this.dataFilePath;
       if (hasDataFile && path !== this.dataFilePath) new Notice(t("driveVaultSyncTheSettingsFile"));
       return data;
     }
@@ -400,7 +424,8 @@ export default class DriveVaultSyncPlugin extends Plugin {
 
   async loadPluginData() {
     const data = await this.readVaultDataFile();
-    const index = trimIndexSnapshots(data?.index ?? {});
+    const storedIndex = data?.index ?? {};
+    const index = trimSnapshots(storedIndex, data?.localManifest?.records);
     const hasPreviousSyncState = Object.keys(index).length > 0 || data?.syncStatus?.lastSummary !== undefined;
     this.pluginData = {
       auth: data?.auth,
@@ -424,7 +449,12 @@ export default class DriveVaultSyncPlugin extends Plugin {
       externalAdopted: data?.externalAdopted,
       syncFailures: data?.syncFailures ?? []
     };
+    this.savedStatus = this.statusKey();
+    this.savedStatusAt = this.pluginData.syncStatus?.lastFinishedAt ?? 0;
+    // The parsed file is no longer needed; it can be as large as the vault's notes.
+    this.cachedRawData = null;
     if (this.importedFromLegacy) await this.savePluginData({});
+    else if (index !== storedIndex) this.stagePluginData({});
   }
 
   async savePluginData(data: Partial<StoredPluginData>): Promise<void> {
@@ -437,61 +467,76 @@ export default class DriveVaultSyncPlugin extends Plugin {
   /** Like savePluginData, but on disk when it returns and an error if that failed. Used before notes are changed. */
   private async savePluginDataNow(data: Partial<StoredPluginData>): Promise<void> {
     this.pluginData = { ...this.pluginData, ...data };
-    const run = this.dataWriteChain.then(() => this.writePluginData());
-    this.dataWriteChain = run.catch(() => undefined);
-    return run;
+    return this.flushPluginData();
+  }
+
+  /** Used during a sync: the pieces of its state reach the disk together, at the latest when it ends. */
+  private stagePluginData(data: Partial<StoredPluginData>): void {
+    this.savePluginData(data).catch((error) => this.log("Could not save the plugin data", error instanceof Error ? error.message : String(error)));
   }
 
   /** Coalesces bursts of saves (a sync updates state many times) into one disk write. */
   private scheduleDataSave(): Promise<void> {
-    if (this.pendingDataFlush) return this.pendingDataFlush;
-    this.pendingDataFlush = new Promise<void>((resolve, reject) => {
-      this.dataFlushTimer = window.setTimeout(() => {
-        this.flushPluginData().then(resolve, reject);
-      }, 500);
-    });
-    return this.pendingDataFlush;
+    if (this.unloaded) return Promise.resolve();
+    if (!this.scheduledSave) {
+      let settle!: (run: Promise<void>) => void;
+      const promise = new Promise<void>((resolve) => { settle = resolve; });
+      const timer = window.setTimeout(() => void this.flushPluginData().catch(() => undefined), 500);
+      this.scheduledSave = { promise, timer, settle };
+    }
+    return this.scheduledSave.promise;
   }
 
   /** Writes are chained so two flushes can never interleave their temp-file/rename steps. */
   private flushPluginData(): Promise<void> {
-    this.dataFlushTimer = undefined;
-    this.pendingDataFlush = undefined;
+    if (this.unloaded) return Promise.reject(new Error(t("thePluginWasTurnedOff")));
+    const scheduled = this.scheduledSave;
+    this.scheduledSave = undefined;
+    if (scheduled) window.clearTimeout(scheduled.timer);
     const run = this.dataWriteChain.then(() => this.writePluginData());
     this.dataWriteChain = run.catch(() => undefined);
+    scheduled?.settle(run);
     return run;
   }
 
   private async writePluginData(): Promise<void> {
     if (this.dataLoadFailed) return;
     const data: StoredPluginData = { ...this.pluginData, settings: this.settings };
-    const body = JSON.stringify(data);
+    const status = this.statusKey();
     const adapter = this.app.vault.adapter;
     try {
-      // Keep the previous good file as a backup, then write atomically (temp file + rename).
-      if (await adapter.exists(this.dataFilePath)) {
-        try {
-          const current = await adapter.read(this.dataFilePath);
-          JSON.parse(current);
-          await adapter.write(this.dataBackupPath, current);
-        } catch {
-          // The current file is unreadable — don't overwrite the backup with it.
-        }
-      }
+      // The new file is complete before the old one is touched; the old one stays as the backup.
       const tmpPath = `${this.dataFilePath}.tmp`;
-      await adapter.write(tmpPath, body);
-      try {
-        await adapter.remove(this.dataFilePath);
-      } catch {
-        // It may not exist yet.
-      }
+      await adapter.write(tmpPath, await serializePluginData(data));
+      if (await adapter.exists(this.dataFilePath) && !await this.keepAsBackup()) await adapter.remove(this.dataFilePath);
       await adapter.rename(tmpPath, this.dataFilePath);
-      this.cachedRawData = data;
     } catch (error) {
       this.log("Atomic data.json write failed, using saveData fallback", error instanceof Error ? error.message : String(error));
       await this.saveData(data);
-      this.cachedRawData = data;
     }
+    this.dataFileIsGood = true;
+    this.savedStatus = status;
+    this.savedStatusAt = Date.now();
+  }
+
+  /** Turns data.json into data.json.bak. False when that is not possible or the file is damaged: the older backup is better then. */
+  private async keepAsBackup(): Promise<boolean> {
+    if (!this.dataFileIsGood) return false;
+    const adapter = this.app.vault.adapter;
+    try {
+      if (await adapter.exists(this.dataBackupPath)) await adapter.remove(this.dataBackupPath);
+      await adapter.rename(this.dataFilePath, this.dataBackupPath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The part of the status that must survive a restart; the times alone are not worth a write after every sync. */
+  private statusKey(): string {
+    const { syncStatus, lastRemoteManifestVersion } = this.pluginData;
+    const { state, lastError, offline, lastSummary } = syncStatus ?? {};
+    return JSON.stringify([state, lastError, offline, lastSummary?.conflicts, lastSummary?.deferred, lastSummary?.errors, lastRemoteManifestVersion]);
   }
 
   getStoredAuth(): StoredAuth | undefined {
@@ -636,7 +681,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
   // -------------------------------------------------------------------------
 
   private isIgnoredBySettings(path: string): boolean {
-    return isIgnored(path, ignoredPatternsFromSettings(this.settings.ignoredPaths));
+    return ignoreMatcherFor(this.settings.ignoredPaths)(path);
   }
 
   private externalMaxBytes(): number {
@@ -803,6 +848,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
   }
 
   async syncNow(manual = false) {
+    if (this.unloaded) return;
     if (this.syncRunning || this.syncEngine?.isRunning()) {
       await this.appendSyncLog("sync-skipped-already-running", { manual, syncRunning: this.syncRunning, engineRunning: this.syncEngine?.isRunning() });
       if (manual) this.openProgressModal();
@@ -847,6 +893,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
       await this.appendSyncLog("sync-finished", summary);
       if (summary?.deferred) this.scheduleDeferredRetry(summary.deferred);
     } catch (error) {
+      if (this.unloaded) return;
       // Without a connection every edit would bring the same message: once is enough, the status bar keeps showing it.
       if (!isNetworkError(error)) new Notice(t("googleDriveSyncFailed", { error: explainError(error) }));
       else if (manual || !wasOffline) new Notice(explainError(error));
@@ -863,13 +910,12 @@ export default class DriveVaultSyncPlugin extends Plugin {
   }
 
   private async safeStartupSync() {
-    if (this.startupSyncRunning) return;
+    if (this.startupSyncRunning || this.unloaded) return;
     this.startupSyncRunning = true;
     this.normalUploadUnlocked = false;
     await this.appendSyncLog("startup-sync-start");
     try {
       await this.syncNow(false);
-      await this.rememberCurrentRemoteMarkers();
       this.normalUploadUnlocked = true;
       await this.appendSyncLog("startup-sync-finished");
     } catch (error) {
@@ -886,7 +932,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
 
   /** Edits made while a sync was running are synced right after it (minus files the sync wrote itself). */
   private schedulePendingEventSync() {
-    if (this.pendingEventPaths.size === 0 || this.isBusy()) return;
+    if (this.unloaded || this.pendingEventPaths.size === 0 || this.isBusy()) return;
     const userEdits = [...this.pendingEventPaths].filter((path) => !this.recentOwnWrites.has(path));
     this.pendingEventPaths.clear();
     if (userEdits.length === 0) return;
@@ -907,7 +953,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
   }
 
   private scheduleAutoSync() {
-    if (!this.settings.autoSyncEnabled || !this.getStoredAuth() || !this.isInitialSyncCompleted() || !this.normalUploadUnlocked) return;
+    if (this.unloaded || !this.settings.autoSyncEnabled || !this.getStoredAuth() || !this.isInitialSyncCompleted() || !this.normalUploadUnlocked) return;
     if (this.debounceTimer !== undefined) window.clearTimeout(this.debounceTimer);
     const delayMs = Math.max(1, this.settings.syncDebounceSeconds) * 1000;
     this.debounceTimer = window.setTimeout(() => {
@@ -1110,6 +1156,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
     if (this.cloudWatchTimer !== undefined) window.clearInterval(this.cloudWatchTimer);
     this.syncTimer = undefined;
     this.cloudWatchTimer = undefined;
+    if (this.unloaded) return;
     if (this.settings.fullSyncFallbackEnabled && this.isInitialSyncCompleted()) {
       const intervalMs = Math.max(1, this.settings.syncIntervalMinutes) * 60 * 1000;
       this.syncTimer = window.setInterval(() => void this.syncNow(), intervalMs);
@@ -1122,6 +1169,11 @@ export default class DriveVaultSyncPlugin extends Plugin {
 
   /** Polls a tiny change marker of the cloud index and starts a sync only when another device changed something. */
   private async checkCloudForChanges() {
+    if (this.unloaded || activeDocument.visibilityState === "hidden") return;
+    if (navigator.onLine === false) {
+      if (Date.now() - this.lastOfflineCheckAt < OFFLINE_CHECK_INTERVAL_MS) return;
+      this.lastOfflineCheckAt = Date.now();
+    }
     if (this.cloudWatchRunning || this.isBusy() || !this.normalUploadUnlocked || !this.getStoredAuth() || !this.isInitialSyncCompleted()) {
       if (Date.now() - this.lastCloudWatchSkipLogAt > 60000) {
         this.lastCloudWatchSkipLogAt = Date.now();
@@ -1158,25 +1210,13 @@ export default class DriveVaultSyncPlugin extends Plugin {
       this.log("Cloud watch detected a remote change", { marker });
       // Remember the marker first so a failing sync is not retried every few seconds;
       // the periodic full check and the next edit still pick the change up.
-      await this.savePluginData({ lastRemoteManifestVersion: marker });
+      this.pluginData = { ...this.pluginData, lastRemoteManifestVersion: marker };
       await this.syncNow();
     } catch (error) {
       this.log("Cloud watch failed", error instanceof Error ? error.message : String(error));
       await this.appendSyncLog("cloud-watch-error", this.errorDetails(error));
     } finally {
       this.cloudWatchRunning = false;
-    }
-  }
-
-  private async rememberCurrentRemoteMarkers() {
-    if (!this.getStoredAuth()) return;
-    try {
-      const marker = await this.drive.getManifestMarker(this.settings.remoteFolderName);
-      await this.savePluginData({ lastRemoteManifestVersion: marker });
-      await this.appendSyncLog("remote-markers-remembered", { marker });
-    } catch (error) {
-      this.log("Could not refresh the cloud watch marker", error instanceof Error ? error.message : String(error));
-      await this.appendSyncLog("remote-markers-error", this.errorDetails(error));
     }
   }
 
@@ -1267,16 +1307,15 @@ export default class DriveVaultSyncPlugin extends Plugin {
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => handle(file, oldPath)));
   }
 
-  /** Phones freeze Obsidian in the background, so timers alone miss the moments around an app switch. */
-  private registerMobileLifecycle() {
+  /** The cloud is not watched while Obsidian is in the background, and phones freeze it there: catch up on return. */
+  private registerLifecycle() {
     this.registerDomEvent(window, "online", () => {
       if (this.pluginData.syncStatus?.offline && this.syncsByItself()) void this.syncNow();
-      else if (Platform.isMobile) this.handleAppResumed();
-    });
-    if (!Platform.isMobile) return;
-    this.registerDomEvent(activeDocument, "visibilitychange", () => {
-      if (activeDocument.visibilityState === "hidden") this.handleAppHidden();
       else this.handleAppResumed();
+    });
+    this.registerDomEvent(activeDocument, "visibilitychange", () => {
+      if (activeDocument.visibilityState !== "hidden") this.handleAppResumed();
+      else if (Platform.isMobile) this.handleAppHidden();
     });
   }
 
@@ -1304,7 +1343,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
     return path.startsWith(".sync/")
       || path.startsWith(".trash/")
       || path.startsWith(`${this.pluginDir}/`)
-      || isIgnored(path, ignoredPatternsFromSettings(this.settings.ignoredPaths));
+      || this.isIgnoredBySettings(path);
   }
 
   // -------------------------------------------------------------------------
@@ -1439,9 +1478,8 @@ export default class DriveVaultSyncPlugin extends Plugin {
 
   private async markInitialSyncCompleted() {
     if (this.pluginData.initialSyncCompleted) return;
-    await this.savePluginData({ initialSyncCompleted: true });
+    await this.savePluginDataNow({ initialSyncCompleted: true });
     this.normalUploadUnlocked = true;
-    await this.rememberCurrentRemoteMarkers();
     this.configureTimers();
     this.onConnectionChange?.();
   }
@@ -1451,9 +1489,13 @@ export default class DriveVaultSyncPlugin extends Plugin {
   // -------------------------------------------------------------------------
 
   private async setSyncStatus(status: SyncStatus) {
-    await this.savePluginData({ syncStatus: status });
+    this.pluginData = { ...this.pluginData, syncStatus: status };
     this.updateStatusBar();
     this.requestStatusRefresh();
+    if (status.state === "syncing") return;
+    if (this.scheduledSave || this.statusKey() !== this.savedStatus || Date.now() - this.savedStatusAt >= STATUS_SAVE_INTERVAL_MS) {
+      await this.savePluginDataNow({});
+    }
   }
 
   private handleStatusBarClick() {
@@ -1566,6 +1608,9 @@ export default class DriveVaultSyncPlugin extends Plugin {
       label = t("googleDriveEverythingSyncedClickTo", { time: status?.lastFinishedAt ? ` (${new Date(status.lastFinishedAt).toLocaleTimeString()})` : "" });
     }
 
+    const shown = [state, icon, text, label].join("\n");
+    if (shown === this.shownStatus) return;
+    this.shownStatus = shown;
     if (this.statusBarEl) {
       this.statusBarEl.empty();
       this.statusBarEl.toggleClass("is-syncing", state === "syncing");
@@ -1583,7 +1628,8 @@ export default class DriveVaultSyncPlugin extends Plugin {
   }
 
   private async recordSyncSuccess(summary: SyncSummary) {
-    await this.rememberCurrentRemoteMarkers();
+    // Exactly the version this sync worked with: whatever another device saved since then is noticed by the next check.
+    this.pluginData = { ...this.pluginData, lastRemoteManifestVersion: this.provider.marker() ?? this.pluginData.lastRemoteManifestVersion };
     await this.setSyncStatus({
       state: "idle",
       lastStartedAt: summary.startedAt,
@@ -1641,7 +1687,7 @@ export default class DriveVaultSyncPlugin extends Plugin {
       }
     }
     const next = Array.from(byPath.values()).sort((a, b) => b.lastFailedAt - a.lastFailedAt).slice(0, 200);
-    await this.savePluginData({ syncFailures: next });
+    this.stagePluginData({ syncFailures: next });
     this.updateStatusBar();
     this.requestStatusRefresh();
   }
@@ -1759,28 +1805,34 @@ export default class DriveVaultSyncPlugin extends Plugin {
     }
   }
 
-  private async flushSyncLog(): Promise<void> {
+  private flushSyncLog(): Promise<void> {
+    this.logWrites = this.logWrites.then(() => this.writeSyncLog());
+    return this.logWrites;
+  }
+
+  private async writeSyncLog(): Promise<void> {
     if (this.pendingLogLines.length === 0) return;
-    const lines = this.pendingLogLines;
+    const added = this.pendingLogLines.join("");
     this.pendingLogLines = [];
+    const { adapter } = this.app.vault;
     try {
-      if (!(await this.app.vault.adapter.exists(".sync"))) await this.app.vault.adapter.mkdir(".sync");
-      if (this.logCache === undefined) {
-        try {
-          this.logCache = await this.app.vault.adapter.read(SYNC_LOG_PATH);
-        } catch {
-          this.logCache = "";
-        }
+      if (this.logSize === undefined) {
+        if (!(await adapter.exists(".sync"))) await adapter.mkdir(".sync");
+        this.logSize = (await adapter.stat(SYNC_LOG_PATH))?.size ?? 0;
       }
-      let next = `${this.logCache}${lines.join("")}`;
-      if (next.length > MAX_SYNC_LOG_BYTES) {
-        next = next.slice(-MAX_SYNC_LOG_BYTES);
-        const firstNewline = next.indexOf("\n");
-        if (firstNewline >= 0) next = next.slice(firstNewline + 1);
-        next = `${new Date().toISOString()} [${this.logSessionId}] log-truncated\n${next}`;
+      if (this.logSize === 0) {
+        await adapter.write(SYNC_LOG_PATH, added);
+        this.logSize = byteSize(added);
+      } else if (this.logSize < MAX_SYNC_LOG_BYTES) {
+        await adapter.append(SYNC_LOG_PATH, added);
+        this.logSize += byteSize(added);
+      } else {
+        // Only the newer half stays, so this rewrite is rare.
+        const recent = `${await adapter.read(SYNC_LOG_PATH)}${added}`.slice(-MAX_SYNC_LOG_BYTES / 2);
+        const next = `${new Date().toISOString()} [${this.logSessionId}] log-truncated\n${recent.slice(recent.indexOf("\n") + 1)}`;
+        await adapter.write(SYNC_LOG_PATH, next);
+        this.logSize = byteSize(next);
       }
-      this.logCache = next;
-      await this.app.vault.adapter.write(SYNC_LOG_PATH, next);
     } catch (error) {
       console.warn("[Drive Vault Sync] Could not write the sync log", error);
     }
@@ -1802,19 +1854,13 @@ function randomHex(bytes: number): string {
   return Array.from(values).map((value) => value.toString(16).padStart(2, "0")).join("");
 }
 
-/**
- * Base snapshots are only used to merge Markdown notes. Older versions also stored them for every
- * other text file, which made the plugin data file very large — drop those on load.
- */
-function trimIndexSnapshots(index: Record<string, SyncIndexEntry>): Record<string, SyncIndexEntry> {
-  const trimmed: Record<string, SyncIndexEntry> = {};
-  for (const [path, entry] of Object.entries(index)) {
-    if (entry.baseSnapshot !== undefined && !path.toLowerCase().endsWith(".md")) {
-      const { baseSnapshot: _snapshot, baseSnapshotHash: _hash, ...rest } = entry;
-      trimmed[path] = rest;
-    } else {
-      trimmed[path] = entry;
-    }
+/** JSON of data.json. The sync state of a large vault is by far the biggest part and is written in portions. */
+async function serializePluginData({ index, localManifest, ...rest }: StoredPluginData): Promise<string> {
+  let body = JSON.stringify(rest).slice(0, -1);
+  if (index) body += `,"index":${await stringifyEntries(index)}`;
+  if (localManifest) {
+    const { records, ...meta } = localManifest;
+    body += `,"localManifest":${JSON.stringify(meta).slice(0, -1)},"records":${await stringifyEntries(records)}}`;
   }
-  return trimmed;
+  return `${body}}`;
 }

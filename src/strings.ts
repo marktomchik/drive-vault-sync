@@ -2689,6 +2689,10 @@ const strings = {
     "“{name}”, {date}, {files}. Notes can no longer be restored from it. The notes themselves do not change.",
     "«{name}», {date}, {files}. З неї більше не можна буде відновити нотатки. Самі нотатки не зміняться."
   ],
+  thePluginWasTurnedOff: [
+    "The plugin was turned off or updated during the sync. The next sync continues where it stopped.",
+    "Плагін вимкнули або оновили під час синхронізації. Наступна синхронізація продовжить із того самого місця."
+  ],
 } satisfies Record<string, readonly [english: string, ukrainian: string]>;
 
 export type StringKey = keyof typeof strings;

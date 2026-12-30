@@ -1,5 +1,8 @@
 import { LocalFileMeta, LocalSyncManifest, RemoteFileMeta, SyncIndexEntry, SyncRecord } from "./types";
 
+/** Characters; enough for several hundred ordinary notes. */
+const SNAPSHOT_BUDGET = 2_000_000;
+
 export function createLocalManifest(deviceId: string): LocalSyncManifest {
   return {
     version: 1,
@@ -26,6 +29,39 @@ export function manifestFromIndex(index: Record<string, SyncIndexEntry>, deviceI
     };
   }
   return manifest;
+}
+
+/**
+ * Keeps the last synced text only for the most recently edited notes. It is needed when a note was changed on two
+ * devices, and for the others Google Drive still has it as an earlier version. Without this limit the plugin's data
+ * file would hold a copy of the whole vault. Returns `index` itself when nothing was dropped.
+ */
+export function trimSnapshots(
+  index: Record<string, SyncIndexEntry>, records: Record<string, SyncRecord> | undefined, budget = SNAPSHOT_BUDGET
+): Record<string, SyncIndexEntry> {
+  const optional: { path: string; editedAt: number; size: number }[] = [];
+  const dropped: string[] = [];
+  for (const [path, entry] of Object.entries(index)) {
+    if (entry.baseSnapshot === undefined) continue;
+    // Versions before 1.2 stored the text of every kind of file, but only Markdown is ever merged.
+    if (!path.toLowerCase().endsWith(".md")) dropped.push(path);
+    else if (entry.lastSyncedRemoteId && entry.lastSyncedRemoteRevision) {
+      optional.push({ path, editedAt: records?.[path]?.lastLocalModified ?? entry.lastSyncedAt, size: entry.baseSnapshot.length });
+    }
+  }
+  optional.sort((a, b) => b.editedAt - a.editedAt);
+  let total = 0;
+  for (const { path, size } of optional) {
+    total += size;
+    if (total > budget) dropped.push(path);
+  }
+  if (dropped.length === 0) return index;
+  const trimmed = { ...index };
+  for (const path of dropped) {
+    const { baseSnapshot: _snapshot, baseSnapshotHash: _hash, ...rest } = trimmed[path];
+    trimmed[path] = rest;
+  }
+  return trimmed;
 }
 
 export function updateRecordFromSync(

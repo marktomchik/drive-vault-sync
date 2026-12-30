@@ -31,6 +31,10 @@ export class OfflineSyncQueue {
   async remove(id: string): Promise<void> {
     await this.setItems(this.getItems().filter((item) => item.id !== id));
   }
+
+  async clear(): Promise<void> {
+    if (this.getItems().length > 0) await this.setItems([]);
+  }
 }
 
 function compactQueue(items: SyncQueueItem[]): SyncQueueItem[] {

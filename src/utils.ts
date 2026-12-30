@@ -44,14 +44,39 @@ export function normalizeVaultPath(path: string): string {
 
 /** Hidden folders are always excluded, whatever the user's list says: the settings folder holds the Google sign-in. */
 export function isIgnored(path: string, ignoredPatterns: string[]): boolean {
-  if (path.split("/").some((part) => part.startsWith("."))) return true;
-  const normalized = normalizeVaultPath(path);
-  return ignoredPatterns.some((pattern) => {
-    const clean = normalizeVaultPath(pattern.trim());
-    if (!clean) return false;
-    if (clean.endsWith("/")) return normalized.startsWith(clean);
-    return normalized === clean || normalized.startsWith(`${clean}/`);
-  });
+  return ignoreMatcher(ignoredPatterns)(path);
+}
+
+const MAX_KNOWN_PATHS = 100_000;
+
+/** Prepares the patterns once; a large vault is checked against them thousands of times. */
+function ignoreMatcher(ignoredPatterns: string[]): (path: string) => boolean {
+  const patterns = ignoredPatterns.map((pattern) => normalizeVaultPath(pattern.trim())).filter(Boolean);
+  const matches = (path: string) => {
+    if (path.startsWith(".") || path.includes("/.")) return true;
+    const normalized = normalizeVaultPath(path);
+    return patterns.some((clean) => normalized.startsWith(clean)
+      && (clean.endsWith("/") || normalized.length === clean.length || normalized[clean.length] === "/"));
+  };
+  // One sync asks about every path several times.
+  const known = new Map<string, boolean>();
+  return (path) => {
+    let answer = known.get(path);
+    if (answer === undefined) {
+      if (known.size >= MAX_KNOWN_PATHS) known.clear();
+      answer = matches(path);
+      known.set(path, answer);
+    }
+    return answer;
+  };
+}
+
+let lastMatcher: { value: string; matches: (path: string) => boolean } | undefined;
+
+/** The check for the “Excluded paths” setting, prepared again only when its text changes. */
+export function ignoreMatcherFor(value: string): (path: string) => boolean {
+  if (lastMatcher?.value !== value) lastMatcher = { value, matches: ignoreMatcher(ignoredPatternsFromSettings(value)) };
+  return lastMatcher.matches;
 }
 
 export function ignoredPatternsFromSettings(value: string): string[] {
@@ -302,6 +327,72 @@ export function safeCollisionPath(path: string): string {
 
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+/** Lets Obsidian draw and react between two parts of long work. Unlike a timer it is not slowed down in the background. */
+function yieldToUi(): Promise<void> {
+  return new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      resolve();
+    };
+    port2.postMessage(null);
+  });
+}
+
+const MAX_WORK_MS = 12;
+
+/** For long loops: `if (pace.due()) await pace.rest();` */
+export class Pace {
+  private since = performance.now();
+
+  due(): boolean {
+    return performance.now() - this.since >= MAX_WORK_MS;
+  }
+
+  async rest(): Promise<void> {
+    await yieldToUi();
+    this.since = performance.now();
+  }
+
+  /** Between two steps that cannot be divided. */
+  async pause(): Promise<void> {
+    if (this.due()) await this.rest();
+  }
+}
+
+/** JSON.stringify for an object with thousands of entries, with pauses, so that saving does not freeze Obsidian. */
+export async function stringifyEntries(entries: Record<string, unknown>, pace = new Pace()): Promise<string> {
+  const parts: string[] = [];
+  for (const key of Object.keys(entries)) {
+    const value = JSON.stringify(entries[key]) as string | undefined;
+    if (value !== undefined) parts.push(`${JSON.stringify(key)}:${value}`);
+    if (pace.due()) await pace.rest();
+  }
+  return `{${parts.join(",")}}`;
+}
+
+/** Runs independent transfers side by side. The first failed one stops the rest; nothing is left running then. */
+export class TaskPool {
+  private running = new Set<Promise<void>>();
+  private failure?: { error: unknown };
+
+  constructor(private size: number) {}
+
+  async add(task: () => Promise<void>): Promise<void> {
+    while (this.running.size >= this.size) await Promise.race(this.running);
+    if (this.failure) return this.idle();
+    const run: Promise<void> = task()
+      .catch((error: unknown) => { this.failure ??= { error }; })
+      .finally(() => this.running.delete(run));
+    this.running.add(run);
+  }
+
+  async idle(): Promise<void> {
+    await Promise.all(this.running);
+    if (this.failure) throw this.failure.error;
+  }
 }
 
 export function encodeQuery(params: Record<string, string | number | boolean | undefined>): string {

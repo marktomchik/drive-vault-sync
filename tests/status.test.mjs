@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { loadSource, shim } from "./source.mjs";
 
+globalThis.activeDocument ??= { visibilityState: "visible" };
 const { overallState, default: Plugin, ConnectionError } = await loadSource({ status: ["overallState"], main: ["default"], googleRequest: ["ConnectionError"] });
 const summary = (extra = {}) => ({ startedAt: 1, finishedAt: 2, uploads: 0, downloads: 0, localDeletes: 0, remoteDeletes: 0, conflicts: 0, errors: 0, ...extra });
 const state = (status, failures = 0) => overallState({ connected: true, syncing: false, firstSyncDone: true, failures, status: { state: "idle", lastFinishedAt: 2, lastSummary: summary(), ...status } });
@@ -28,7 +29,7 @@ function plugin(answers, settings = {}) {
   Object.assign(item, {
     settings: { cloudWatchEnabled: true, ...settings }, pluginData: { auth: {}, initialSyncCompleted: true, syncStatus: { state: "idle", lastSummary: summary() }, lastRemoteManifestVersion: "m" },
     dirtyPaths: new Set(), pendingEventPaths: new Set(), normalUploadUnlocked: true, log: () => {}, appendSyncLog: async () => {},
-    savePluginData: async (data) => { Object.assign(item.pluginData, data); }, rememberCurrentRemoteMarkers: async () => {}, updateStatusBar: () => {}, requestStatusRefresh: () => {},
+    savePluginDataNow: async (data) => { Object.assign(item.pluginData, data); }, provider: { marker: () => "m" }, updateStatusBar: () => {}, requestStatusRefresh: () => {},
     hasNewExternalFiles: async () => false, drive: { getManifestMarker: async () => "m" },
     syncEngine: { isRunning: () => false, getProgress: () => ({ active: false }), consumeLocalWrites: () => new Set(), syncNow: async () => { calls.syncs += 1; const answer = answers.shift(); if (answer instanceof Error) throw answer; return answer; } }
   });
@@ -49,4 +50,32 @@ test("without a connection the user is told once, and the sync is repeated as so
   assert.equal(item.pluginData.syncStatus.offline, undefined);
   await item.checkCloudForChanges();
   assert.equal(calls.syncs, 3, "nothing to repeat any more");
+});
+
+test("a change another device saves during a sync is noticed by the next check", async () => {
+  const { item, calls } = plugin([summary(), summary()]);
+  let onDrive = "m2";
+  item.provider = { marker: () => "m2" };
+  item.drive = { getManifestMarker: async () => onDrive };
+  await item.checkCloudForChanges();
+  assert.equal(calls.syncs, 1);
+  assert.equal(item.pluginData.lastRemoteManifestVersion, "m2");
+  onDrive = "m3"; // saved after this sync had read the index, but before it finished
+  await item.checkCloudForChanges();
+  assert.equal(calls.syncs, 2);
+});
+
+test("nothing is asked from Google in the background or after the plugin was turned off", async () => {
+  const { item, calls } = plugin([]);
+  let requests = 0;
+  item.drive = { getManifestMarker: async () => { requests += 1; return "other"; } };
+  activeDocument.visibilityState = "hidden";
+  await item.checkCloudForChanges();
+  activeDocument.visibilityState = "visible";
+  item.unloaded = true;
+  await item.checkCloudForChanges();
+  await item.syncNow();
+  await item.safeStartupSync();
+  assert.equal(requests, 0);
+  assert.equal(calls.syncs, 0);
 });

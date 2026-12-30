@@ -62,14 +62,23 @@ export type BackupWriter = {
   finish: (deletedPaths: string[]) => Promise<BackupMeta | undefined>;
 };
 
+/** `isNew`: created during this sync, so nothing can be in it yet. */
+type VaultFolder = { id: string; isNew: boolean };
+
 export class GoogleDriveClient {
   /**
    * Also accept a sync folder that belongs to someone else. Only for vaults that already sync: a new vault must
    * never attach itself to a folder that somebody merely shared with this account.
    */
   allowSharedRoot: () => boolean = () => false;
+  /** Larger files are not downloaded: a phone would run out of memory and close Obsidian. */
+  maxDownloadBytes = Infinity;
   private rootFolderCache?: { name: string; id: string };
   private filesFolderCache?: { rootId: string; id: string };
+  /** The index as this device last read or saved it. */
+  private knownManifest?: { fileId: string; revision: string; manifest: RemoteManifest };
+  /** Folders used in the current sync, so they are not looked up (or created twice) for every single file. */
+  private folders = new Map<string, Promise<VaultFolder>>();
 
   constructor(private auth: GoogleAuth, private queue: RequestQueue) {}
 
@@ -78,34 +87,42 @@ export class GoogleDriveClient {
   }
 
   async loadRemoteState(folderName: string, vaultId: string): Promise<RemoteState> {
+    this.folders.clear();
     const rootFolderId = await this.ensureFolder(folderName);
-    const filesFolderId = await this.ensureFolder("files", rootFolderId);
-    const manifestFile = await this.findChild(rootFolderId, MANIFEST_NAME);
+    const [filesFolderId, manifestFile] = await Promise.all([
+      this.ensureFolder("files", rootFolderId),
+      this.findChild(rootFolderId, MANIFEST_NAME)
+    ]);
     if (!manifestFile) {
       const manifest: RemoteManifest = { version: 1, vaultId, updatedAt: Date.now(), files: {} };
       return { rootFolderId, filesFolderId, manifest, loaded: copyManifest(manifest) };
     }
-    const manifest = await this.downloadManifest(manifestFile.id);
+    const { id, headRevisionId } = manifestFile;
+    // A revision never changes, so the index is downloaded only after somebody saved a new one.
+    const known = headRevisionId && this.knownManifest?.fileId === id && this.knownManifest.revision === headRevisionId ? this.knownManifest.manifest : undefined;
+    const loaded = known ?? await this.downloadManifest(id);
+    this.knownManifest = headRevisionId ? { fileId: id, revision: headRevisionId, manifest: loaded } : undefined;
+    const manifest = copyManifest(loaded);
     return {
       rootFolderId,
       filesFolderId,
-      manifestFileId: manifestFile.id,
+      manifestFileId: id,
       manifest,
-      loaded: copyManifest(manifest),
+      loaded,
       // Read before the content: if the index changes in between, saving notices it and merges once more.
-      manifestRevision: manifestFile.headRevisionId
+      manifestRevision: headRevisionId
     };
   }
 
   /**
-   * Cheap change marker for the remote index: Drive bumps a file's `version` on every content change.
+   * Cheap change marker for the remote index: every save creates a new revision.
    * Lets cloud watch poll with a tiny metadata request instead of downloading the whole index.
    */
   async getManifestMarker(folderName: string): Promise<string | undefined> {
     const rootFolderId = await this.cachedRootFolderId(folderName);
-    const manifestFile = await this.findChild(rootFolderId, MANIFEST_NAME, undefined, "files(id,version,modifiedTime)");
+    const manifestFile = await this.findChild(rootFolderId, MANIFEST_NAME, undefined, "files(id,headRevisionId)");
     if (!manifestFile) return undefined;
-    return `${manifestFile.id}:${manifestFile.version ?? manifestFile.modifiedTime ?? ""}`;
+    return manifestMarker(manifestFile.id, manifestFile.headRevisionId);
   }
 
   private async cachedRootFolderId(folderName: string): Promise<string> {
@@ -241,6 +258,7 @@ export class GoogleDriveClient {
       mergeInto(await this.downloadManifest(fileId, overwritten));
     }
     state.loaded = copyManifest(state.manifest);
+    this.knownManifest = state.manifestRevision ? { fileId: state.manifestFileId, revision: state.manifestRevision, manifest: state.loaded } : undefined;
     for (const fileId of state.trashAfterSave ?? []) {
       // Leftovers only cost space; the index is already saved.
       await this.trashFile(fileId).catch(() => undefined);
@@ -383,13 +401,15 @@ export class GoogleDriveClient {
     return this.downloadJson<BackupData>(fileId);
   }
 
-  async downloadFile(fileId: string, size?: number): Promise<ArrayBuffer> {
+  async downloadFile(fileId: string, size = 0): Promise<ArrayBuffer> {
+    if (size > this.maxDownloadBytes) throw new Error(t("theFileIsTooLargeFor"));
     const response = await this.call("download", { url: `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`, method: "GET" }, { bytes: size });
     return response.arrayBuffer;
   }
 
   /** An earlier version of a file; Drive keeps them for about 30 days. */
-  async downloadRevision(fileId: string, revisionId: string, size?: number): Promise<ArrayBuffer> {
+  async downloadRevision(fileId: string, revisionId: string, size = 0): Promise<ArrayBuffer> {
+    if (size > this.maxDownloadBytes) throw new Error(t("theFileIsTooLargeFor"));
     const url = `${DRIVE_API}/files/${encodeURIComponent(fileId)}/revisions/${encodeURIComponent(revisionId)}?alt=media`;
     const response = await this.call("download-version", { url, method: "GET" }, { bytes: size });
     return response.arrayBuffer;
@@ -407,8 +427,21 @@ export class GoogleDriveClient {
         if (googleErrorKind(error) !== "missing") throw error;
       }
     }
-    const parentId = await this.ensureFolderPath(path.split("/").slice(0, -1), filesFolderId);
+    try {
+      const created = await this.storeInFolder(path, content, mimeType, filesFolderId, checks);
+      if (!created.trashed) return created;
+    } catch (error) {
+      if (googleErrorKind(error) !== "missing") throw error;
+    }
+    // The folder was deleted on Google Drive during this sync: look it up again.
+    this.folders.clear();
+    return this.storeInFolder(path, content, mimeType, filesFolderId, checks);
+  }
+
+  private async storeInFolder(path: string, content: string | ArrayBuffer, mimeType: string, filesFolderId: string, checks: UploadChecks): Promise<DriveFile> {
+    const { id: parentId, isNew } = await this.vaultFolder(path.split("/").slice(0, -1), filesFolderId);
     const name = path.split("/").pop() || path;
+    if (isNew) return this.createFile(name, parentId, content, mimeType, checks.hash);
     // Reuse a same-named file already in the folder (e.g. left by an interrupted sync) instead of creating a duplicate.
     const existing = await this.findChild(parentId, name);
     if (existing && existing.name === name && existing.mimeType !== FOLDER_MIME && !checks.isUsed?.(existing.id)) {
@@ -448,16 +481,36 @@ export class GoogleDriveClient {
   }
 
   private async ensureFolderPath(parts: string[], rootId: string): Promise<string> {
-    let parentId = rootId;
+    return (await this.vaultFolder(parts, rootId)).id;
+  }
+
+  private async vaultFolder(parts: string[], rootId: string): Promise<VaultFolder> {
+    let folder: VaultFolder = { id: rootId, isNew: false };
     for (const part of parts.filter(Boolean)) {
-      parentId = await this.ensureFolder(part, parentId);
+      const parent = folder;
+      const key = `${parent.id}/${part}`;
+      let found = this.folders.get(key);
+      if (!found) {
+        found = this.findOrCreateFolder(part, parent);
+        this.folders.set(key, found);
+        found.catch(() => this.folders.delete(key));
+      }
+      folder = await found;
     }
-    return parentId;
+    return folder;
+  }
+
+  private async findOrCreateFolder(name: string, parent: VaultFolder): Promise<VaultFolder> {
+    const existing = parent.isNew ? undefined : await this.findChild(parent.id, name, FOLDER_MIME);
+    return existing ? { id: existing.id, isNew: false } : { id: await this.createFolder(name, parent.id), isNew: true };
   }
 
   private async ensureFolder(name: string, parentId?: string): Promise<string> {
     const existing = await this.findChild(parentId, name, FOLDER_MIME);
-    if (existing) return existing.id;
+    return existing ? existing.id : this.createFolder(name, parentId);
+  }
+
+  private async createFolder(name: string, parentId?: string): Promise<string> {
     const metadata: Record<string, unknown> = { name, mimeType: FOLDER_MIME };
     if (parentId) metadata.parents = [parentId];
     const created = await this.requestJson<DriveFile>(`${DRIVE_API}/files?fields=id,name,mimeType`, "POST", metadata);
@@ -599,5 +652,9 @@ function escapeDriveQuery(value: string): string {
 }
 
 function manifestJson(manifest: RemoteManifest): string {
-  return JSON.stringify(manifest, null, 2);
+  return JSON.stringify(manifest);
+}
+
+export function manifestMarker(fileId: string, revision: string | undefined): string {
+  return `${fileId}:${revision ?? ""}`;
 }

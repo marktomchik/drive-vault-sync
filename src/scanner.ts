@@ -1,7 +1,7 @@
 import { t } from "./strings";
 import { TFile, Vault } from "obsidian";
 import { LocalFileMeta } from "./types";
-import { contentFor, getExtension, ignoredPatternsFromSettings, isIgnored, isLikelyText, sha256Hex } from "./utils";
+import { contentFor, getExtension, ignoreMatcherFor, isLikelyText, Pace, sha256Hex } from "./utils";
 
 const DEFAULT_SCAN_CONCURRENCY = 6;
 
@@ -11,14 +11,21 @@ export type ScanCacheEntry = { mtime: number; size: number; hash: string };
 export type ScanOptions = {
   cache?: Record<string, ScanCacheEntry>;
   onProgress?: (scanned: number, total: number) => void;
+  /** Called for new or changed files that are too large for this device; they are missing in the result. */
+  onTooLarge?: (path: string) => void;
 };
 
 export class LocalVaultScanner {
-  constructor(private vault: Vault, private getIgnoredPaths: () => string, private concurrency = DEFAULT_SCAN_CONCURRENCY) {}
+  constructor(private vault: Vault, private getIgnoredPaths: () => string, private concurrency = DEFAULT_SCAN_CONCURRENCY, private maxBytes = Infinity) {}
 
   async scan(options?: ScanOptions): Promise<Record<string, LocalFileMeta>> {
-    const ignored = ignoredPatternsFromSettings(this.getIgnoredPaths());
-    const files = this.vault.getFiles().filter((file) => !isIgnored(file.path, ignored));
+    const isIgnored = ignoreMatcherFor(this.getIgnoredPaths());
+    const files: TFile[] = [];
+    const pace = new Pace();
+    for (const file of this.vault.getFiles()) {
+      if (!isIgnored(file.path)) files.push(file);
+      if (pace.due()) await pace.rest();
+    }
     const result: Record<string, LocalFileMeta> = {};
     const total = files.length;
     let scanned = 0;
@@ -26,8 +33,13 @@ export class LocalVaultScanner {
     let cursor = 0;
     const worker = async () => {
       while (cursor < files.length) {
+        if (pace.due()) await pace.rest();
+        // Another worker may have taken the last file meanwhile.
         const file = files[cursor++];
-        result[file.path] = await this.scanFile(file, options?.cache?.[file.path]);
+        if (!file) return;
+        const known = this.fromCache(file, options?.cache?.[file.path]);
+        if (!known && this.isTooLarge(file.stat.size)) options?.onTooLarge?.(file.path);
+        else result[file.path] = known ?? await this.readFile(file);
         scanned += 1;
         options?.onProgress?.(scanned, total);
       }
@@ -36,10 +48,15 @@ export class LocalVaultScanner {
     return result;
   }
 
+  isTooLarge(bytes: number): boolean {
+    return bytes > this.maxBytes;
+  }
+
   /** Text only when it holds exactly the bytes on disk; otherwise the bytes themselves. */
   async read(path: string, forceBinary = false): Promise<string | ArrayBuffer> {
     const file = this.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile)) throw new Error(t("isNoLongerOnThisDevice", { path }));
+    if (this.isTooLarge(file.stat.size)) throw new Error(t("theFileIsTooLargeFor"));
     const bytes = await this.vault.readBinary(file);
     return forceBinary ? bytes : contentFor(path, bytes);
   }
@@ -50,20 +67,15 @@ export class LocalVaultScanner {
     return this.vault.read(file);
   }
 
-  private async scanFile(file: TFile, cached?: ScanCacheEntry): Promise<LocalFileMeta> {
-    const isText = isLikelyText(file.path);
+  private fromCache(file: TFile, cached?: ScanCacheEntry): LocalFileMeta | undefined {
+    if (!cached || cached.mtime !== file.stat.mtime || cached.size !== file.stat.size) return undefined;
+    const { mtime, size, hash } = cached;
+    return { path: file.path, hash, size, extension: getExtension(file.path), mtime, isText: isLikelyText(file.path) };
+  }
+
+  private async readFile(file: TFile): Promise<LocalFileMeta> {
     // Taken before reading: if the file is saved meanwhile, the next scan sees another time and reads it again.
     const { mtime } = file.stat;
-    if (cached && cached.mtime === mtime && cached.size === file.stat.size) {
-      return {
-        path: file.path,
-        hash: cached.hash,
-        size: cached.size,
-        extension: getExtension(file.path),
-        mtime,
-        isText
-      };
-    }
     // Always the raw bytes: reading as text can silently change what is not valid UTF-8.
     const content = await this.vault.readBinary(file);
     return {
@@ -72,7 +84,7 @@ export class LocalVaultScanner {
       size: content.byteLength,
       extension: getExtension(file.path),
       mtime,
-      isText
+      isText: isLikelyText(file.path)
     };
   }
 }

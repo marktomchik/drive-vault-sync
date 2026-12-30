@@ -224,6 +224,7 @@ export function device(cloud, name, initial = {}, options = {}) {
   const hidden = (path) => !options.listHidden && path.split("/").some((part) => part.startsWith("."));
   const create = async (path, content) => {
     if (find(files, path) !== undefined) throw new Error("File already exists.");
+    if (options.slowDisk) await new Promise((resolve) => setTimeout(resolve, 1)); // like Obsidian: first look, then write
     const parent = path.split("/").slice(0, -1).join("/");
     if (parent && !folders.has(parent)) throw new Error("ENOENT: no such folder");
     state.crash?.("write", path, content);
@@ -266,12 +267,13 @@ export function device(cloud, name, initial = {}, options = {}) {
   };
   const vaultId = options.vaultId ?? `${name}-vault`;
   const deviceId = `${name}-device-id`;
-  const drive = new GoogleDriveClient({ getValidAccessToken: async () => name, renewAccessToken: async () => name }, new RequestQueue(2));
+  const drive = new GoogleDriveClient({ getValidAccessToken: async () => name, renewAccessToken: async () => name }, new RequestQueue(options.requests ?? 2));
+  drive.maxDownloadBytes = options.maxBytes ?? Infinity;
   const provider = new GoogleDriveProvider(drive, () => "ObsidianGoogleDriveSync", () => vaultId, () => deviceId, () => name);
   const isIgnored = (path) => state.ignored.split("\n").filter(Boolean).some((folder) => path.startsWith(folder));
   const engine = new SyncEngine({
     app, drive, provider,
-    scanner: new LocalVaultScanner(vault, () => state.ignored),
+    scanner: new LocalVaultScanner(vault, () => state.ignored, undefined, options.maxBytes),
     offlineQueue: new OfflineSyncQueue(() => state.queue, async (queue) => { state.queue = queue; }, () => deviceId),
     getRemoteFolderName: () => "ObsidianGoogleDriveSync",
     getVaultId: () => vaultId,
@@ -279,6 +281,8 @@ export function device(cloud, name, initial = {}, options = {}) {
     setCloudLink: async (link) => { state.link = link; },
     getPendingWrites: () => state.pendingWrites,
     setPendingWrites: async (writes) => { state.pendingWrites = structuredClone(writes); },
+    getTransferConcurrency: () => options.parallel ?? 3,
+    isStopped: () => state.stopped === true,
     getIndex: () => state.index,
     setIndex: async (index) => { state.crash?.("index"); state.index = structuredClone(index); },
     getLocalManifest: () => state.records,
