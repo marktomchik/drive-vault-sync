@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { bytes, loadSource, manifestOf, sha } from "./source.mjs";
+import { savedState } from "./engineOptions.mjs";
 
 const { GoogleDriveClient, SyncEngine, ...external } = await loadSource({
   drive: ["GoogleDriveClient"],
@@ -149,25 +150,21 @@ test("the full check skips known, adopted, Google-native, dot and ignored files"
 
 // The same through the sync engine -------------------------------------------------------------
 
-function createEngine(drive, options = {}) {
+function createEngine(drive, options = {}, settings = {}) {
   const calls = { blind: 0, held: [], fullAt: [], logs: [] };
+  const saved = { lastExternalScanAt: Date.now(), lastExternalFullScanAt: Date.now() };
   const engine = new SyncEngine({
     drive,
+    ...savedState(saved, { externalImportMode: "on", externalMaxFileSizeMB: 1000, externalTrashOriginals: true, externalDedupe: true, ...settings },
+      ({ lastExternalFullScanAt }) => { if (lastExternalFullScanAt) calls.fullAt.push(lastExternalFullScanAt); }),
     appendLog: async (event) => { calls.logs.push(event); },
     canSeeExternalFiles: () => true,
-    getExternalImportMode: () => "on",
-    getExternalScanAt: () => Date.now(),
     isIgnoredPath: none,
-    getExternalMaxBytes: () => 1e9,
-    getExternalAdopted: () => ({}),
-    addExternalAdopted: async () => {},
-    shouldFullScanExternal: (manual) => manual,
-    setExternalFullScanAt: async (time) => { calls.fullAt.push(time); },
     onExternalBlind: () => { calls.blind += 1; },
     onExternalHeld: (count) => { calls.held.push(count); },
     ...options
   });
-  return { engine, calls };
+  return { engine, calls, saved };
 }
 const missed = () => new FakeDrive({
   folder: [{ id: "other-app", path: "1 Щоденник/note.md", mimeType: "text/markdown", size: "5", modifiedTime: "2026-11-23T11:37:00Z", headRevisionId: "r1" }],
@@ -196,9 +193,19 @@ test("an automatic sync runs only the quick check", async () => {
   assert.equal(calls.fullAt.length, 0);
 });
 
+test("the whole folder is checked again when the chosen hours have passed", async () => {
+  for (const [hoursAgo, created] of [[5, 0], [7, 1]]) {
+    const drive = missed();
+    const { engine, saved } = createEngine(drive, {}, { externalFullScanHours: 6 });
+    saved.lastExternalFullScanAt = Date.now() - hoursAgo * 3_600_000;
+    await engine.importExternalFiles(stateOf(), {}, false);
+    assert.equal(drive.log.created.length, created, `${hoursAgo} hours`);
+  }
+});
+
 test("tidy-up can be turned off", async () => {
   const drive = missed();
-  const { engine } = createEngine(drive, { getExternalTrashOriginals: () => false });
+  const { engine } = createEngine(drive, {}, { externalTrashOriginals: false });
   await engine.importExternalFiles(stateOf(), {}, true);
   await engine.finishExternalImport();
   assert.equal(drive.log.created.length, 1);
@@ -219,7 +226,7 @@ test("limited sign-in with import on tells the user; import off stays silent", a
   const limited = createEngine(new FakeDrive(), { canSeeExternalFiles: () => false });
   await limited.engine.importExternalFiles(stateOf(), {}, true);
   assert.equal(limited.calls.blind, 1);
-  const off = createEngine(new FakeDrive(), { canSeeExternalFiles: () => false, getExternalImportMode: () => "off" });
+  const off = createEngine(new FakeDrive(), { canSeeExternalFiles: () => false }, { externalImportMode: "off" });
   await off.engine.importExternalFiles(stateOf(), {}, true);
   assert.equal(off.calls.blind, 0);
 });

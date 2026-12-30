@@ -4,6 +4,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { build } from "esbuild";
+import { savedState } from "./engineOptions.mjs";
 
 const outfile = path.join(tmpdir(), `dvs-test-sync-${Date.now()}.mjs`);
 const shimPath = path.resolve("tests/obsidian-shim.mjs");
@@ -106,9 +107,6 @@ function createDrive({ failUploadFor = new Set() } = {}) {
     },
     async trashFile(id) {
       blobs.delete(id);
-    },
-    async createBackup() {
-      return {};
     }
   };
   return drive;
@@ -131,24 +129,7 @@ function createEngine({ app, drive }) {
     drive,
     provider,
     offlineQueue,
-    getRemoteFolderName: () => "Folder",
-    getVaultId: () => "vault",
-    getIndex: () => pluginData.index,
-    setIndex: async (index) => { pluginData.index = index; },
-    getLocalManifest: () => pluginData.localManifest,
-    setLocalManifest: async (manifest) => { pluginData.localManifest = manifest; },
-    getOfflineQueueItems: () => pluginData.offlineQueue,
-    getMaxDeletionPercent: () => 100,
-    getConflictPolicy: () => "keep-both",
-    getDeviceId: () => "device-a",
-    getDeviceName: () => "Laptop",
-    getAppliedCommandIds: () => [],
-    setAppliedCommandIds: async () => undefined,
-    getBackupEnabled: () => false,
-    getBackupMode: () => "safety-only",
-    getBackupIntervalMinutes: () => 30,
-    getMaxBackups: () => 10,
-    appendLog: async () => undefined,
+    ...savedState(pluginData, { remoteFolderName: "Folder", maxDeletionPercent: 100, backupEnabled: false, backupMode: "safety-only" }),
     persistFailures: async (failures) => { pluginData.failures = failures; },
     onProgress: (state) => progressStates.push({ stage: state.stage, active: state.active, total: state.total })
   });
@@ -311,12 +292,13 @@ test("text typed between the scan and the upload is uploaded with its own hash",
   const { app, vault } = createVault({ "Note.md": "first words" });
   const drive = createDrive();
   const { engine, pluginData } = createEngine({ app, drive });
-  const provider = engine.options.provider;
-  const listChanges = provider.listChanges.bind(provider);
+  const { scanner } = engine.options;
+  const scan = scanner.scan.bind(scanner);
   // The user keeps typing right after the scan.
-  provider.listChanges = async () => {
+  scanner.scan = async (options) => {
+    const found = await scan(options);
     vault.put("Note.md", "first words and more typing");
-    return listChanges();
+    return found;
   };
 
   await engine.syncNow(false);
@@ -325,7 +307,7 @@ test("text typed between the scan and the upload is uploaded with its own hash",
   assert.equal(drive.blobs.get(remote.driveFileId), "first words and more typing");
   assert.equal(remote.hash, await sha("first words and more typing"), "cloud hash must match the uploaded text");
   assert.equal(pluginData.index["Note.md"].lastSyncedHash, remote.hash);
-  provider.listChanges = listChanges;
+  scanner.scan = scan;
   const second = await engine.syncNow(false);
   assert.equal(second.uploads + second.downloads + second.conflicts, 0, "nothing left to do afterwards");
 });

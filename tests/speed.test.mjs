@@ -5,7 +5,7 @@ import { Cloud, device, pair, resetUi, settle, ui } from "./cloud.mjs";
 import { loadSource } from "./source.mjs";
 
 const { trimSnapshots, TaskPool, stringifyEntries } = await loadSource({
-  localManifest: ["trimSnapshots"], utils: ["TaskPool", "stringifyEntries"]
+  memory: ["trimSnapshots"], utils: ["TaskPool", "stringifyEntries"]
 });
 const many = (count, folder = "New/Deep") => Object.fromEntries(Array.from({ length: count }, (_, i) => [`${folder}/${i % 3}/n${i}.md`, `text ${i}`]));
 /** Requests overlap only if each one takes a moment. */

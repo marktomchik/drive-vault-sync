@@ -7,7 +7,7 @@ const { buildTransferUrl, decodeTransferPayload, encryptAuth, decryptAuth, MIN_T
   authTransfer: ["buildTransferUrl", "decodeTransferPayload", "encryptAuth", "decryptAuth", "MIN_TRANSFER_PASSWORD"]
 });
 
-const auth = { access_token: "AT", refresh_token: "RT", expires_at: 1, scope: "https://www.googleapis.com/auth/drive", client_id: "123-desk.apps.googleusercontent.com", client_secret: "sec" };
+const auth = { access_token: "the-access-token", refresh_token: "the-refresh-token", expires_at: 1, scope: "https://www.googleapis.com/auth/drive", client_id: "123-desk.apps.googleusercontent.com", client_secret: "the-client-secret" };
 const plain = { v: 1, encrypted: false, auth };
 const link = buildTransferUrl(plain);
 
@@ -34,7 +34,7 @@ test("an encrypted payload round-trips through the link, only with the right pas
   assert.equal(back.encrypted, true);
   assert.equal(back.data, encrypted.data);
   assert.ok(back.iterations >= 600_000);
-  assert.doesNotMatch(atob(back.data), /RT|sec/);
+  for (const secret of [auth.refresh_token, auth.client_secret, "access_token"]) assert.ok(!atob(back.data).includes(secret));
   assert.deepEqual(await decryptAuth(back, "password"), auth);
   await assert.rejects(async () => decryptAuth(back, "wrong"));
 });

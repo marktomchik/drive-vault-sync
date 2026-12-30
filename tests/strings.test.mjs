@@ -71,7 +71,7 @@ test("errors from the system and from Google say what to do", () => {
 
 test("a shared log hides names inside Ukrainian messages too", () => {
   const texts = [t("isNoLongerInTheCloud", { path: "Таємниця" }), t("theFolderCouldNotBeCreated", { current: "Таємниця" }), t("aFolderNamedIsNeededBut", { current: "Таємниця" }),
-    t("isNoLongerOnThisDevice", { path: "Таємниця" }), t("thereAreTooManyCopiesOf", { path: "Таємниця" }), t("theEntryForIsBroken", { path: "Таємниця" }),
+    t("isNoLongerOnThisDevice", { path: "Таємниця" }), t("theEntryForIsBroken", { path: "Таємниця" }),
     t("theGoogleDriveFolderNowHolds", { remoteFolderName: "Таємниця" }), t("movedFrom", { path: "Таємниця" }), t("windowsCouldMistakeTheFolderFor", { value: "Таємниця" })];
   for (const text of texts) {
     assert.match(text, /Таємниця/);

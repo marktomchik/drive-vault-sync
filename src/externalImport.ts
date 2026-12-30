@@ -1,7 +1,7 @@
 import { DriveFile, DriveVaultFile, FOLDER_MIME, GoogleDriveClient } from "./drive";
 import { mimeType } from "./provider";
-import { ExternalAdoptedEntry, LocalFileMeta, RemoteManifest, RemoteState } from "./types";
-import { isLikelyText, sha256Hex } from "./utils";
+import { DEFAULT_SETTINGS, DriveVaultSyncSettings, ExternalAdoptedEntry, LocalFileMeta, RemoteManifest, RemoteState } from "./types";
+import { contentFor, sha256Hex } from "./utils";
 
 /**
  * Import of files that other apps put into the vault folder in Google Drive.
@@ -14,7 +14,10 @@ import { isLikelyText, sha256Hex } from "./utils";
 
 /** More files than this at once always wait for the user's review. */
 export const EXTERNAL_IMPORT_LIMIT = 50;
-export const DEFAULT_EXTERNAL_MAX_BYTES = 20 * 1024 * 1024;
+/** Larger files from other apps are left alone. */
+export function externalMaxBytes({ externalMaxFileSizeMB }: Pick<DriveVaultSyncSettings, "externalMaxFileSizeMB">): number {
+  return Math.max(1, Number(externalMaxFileSizeMB) || DEFAULT_SETTINGS.externalMaxFileSizeMB) * 1024 * 1024;
+}
 
 const FIRST_SCAN_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
 /** Drive's change times can lag a little, so every check overlaps the previous one. */
@@ -238,7 +241,6 @@ export async function importExternalFiles(
       result.skipped.push({ path, reason: "too-large" });
       continue;
     }
-    const isText = isLikelyText(path);
     const hash = await sha256Hex(data);
     if (live?.hash === hash) {
       result.adopted[file.id] = adoptedEntry;
@@ -254,9 +256,9 @@ export async function importExternalFiles(
     let uploaded: DriveFile;
     try {
       if (live?.driveFileId && !(await drive.isGone(live.driveFileId))) {
-        uploaded = await drive.updateContent(live.driveFileId, data, mimeType(path, isText));
+        uploaded = await drive.updateContent(live.driveFileId, data, mimeType(path, contentFor(path, data)));
       } else {
-        uploaded = await drive.createVaultFile(path, data, mimeType(path, isText), state.filesFolderId);
+        uploaded = await drive.createVaultFile(path, data, mimeType(path, contentFor(path, data)), state.filesFolderId);
         await options.saveOwn?.({ [uploaded.id]: { path, own: true, at: now } });
       }
     } catch {

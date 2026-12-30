@@ -5,7 +5,7 @@ import { loadSource, shim } from "./source.mjs";
 
 globalThis.activeDocument ??= { visibilityState: "visible" };
 globalThis.navigator ??= {}; // Node 20, used by the release build, has none
-const { overallState, default: Plugin, ConnectionError } = await loadSource({ status: ["overallState"], main: ["default"], googleRequest: ["ConnectionError"] });
+const { overallState, default: Plugin, Timers, ConnectionError } = await loadSource({ status: ["overallState"], main: ["default"], timers: ["Timers"], googleRequest: ["ConnectionError"] });
 const summary = (extra = {}) => ({ startedAt: 1, finishedAt: 2, uploads: 0, downloads: 0, localDeletes: 0, remoteDeletes: 0, conflicts: 0, errors: 0, ...extra });
 const state = (status, failures = 0) => overallState({ connected: true, syncing: false, firstSyncDone: true, failures, status: { state: "idle", lastFinishedAt: 2, lastSummary: summary(), ...status } });
 
@@ -29,7 +29,7 @@ function plugin(answers, settings = {}) {
   const calls = { syncs: 0 };
   Object.assign(item, {
     settings: { cloudWatchEnabled: true, ...settings }, pluginData: { auth: {}, initialSyncCompleted: true, syncStatus: { state: "idle", lastSummary: summary() }, lastRemoteManifestVersion: "m" },
-    dirtyPaths: new Set(), pendingEventPaths: new Set(), normalUploadUnlocked: true, log: () => {}, appendSyncLog: async () => {},
+    dirtyPaths: new Set(), pendingEventPaths: new Set(), autoSyncAllowed: true, lastAt: {}, timers: new Timers(), log: () => {}, appendSyncLog: async () => {},
     savePluginDataNow: async (data) => { Object.assign(item.pluginData, data); }, provider: { marker: () => "m" }, updateStatusBar: () => {}, requestStatusRefresh: () => {},
     hasNewExternalFiles: async () => false, drive: { getManifestMarker: async () => "m" },
     syncEngine: { isRunning: () => false, getProgress: () => ({ active: false }), consumeLocalWrites: () => new Set(), syncNow: async () => { calls.syncs += 1; const answer = answers.shift(); if (answer instanceof Error) throw answer; return answer; } }
@@ -76,7 +76,49 @@ test("nothing is asked from Google in the background or after the plugin was tur
   item.unloaded = true;
   await item.checkCloudForChanges();
   await item.syncNow();
-  await item.safeStartupSync();
+  await item.runStartupSync();
   assert.equal(requests, 0);
   assert.equal(calls.syncs, 0);
+});
+
+test("edits and checks wait for the sync at startup, and what was edited meanwhile is sent after it", async () => {
+  const { item, calls } = plugin([summary()], { autoSyncEnabled: true, syncDebounceSeconds: 2 });
+  item.autoSyncAllowed = false;
+  item.scheduleAutoSync();
+  assert.equal(item.timers.isRunning("edits"), false, "too early");
+  item.configureTimers = () => {};
+  const running = item.runStartupSync();
+  item.pendingEventPaths.add("Note.md");
+  await running;
+  assert.equal(calls.syncs, 1);
+  assert.deepEqual([...item.dirtyPaths], ["Note.md"]);
+  assert.equal(item.timers.isRunning("edits"), true);
+  item.timers.stopAll();
+});
+
+test("what the sync wrote itself is not sent back as an edit", async () => {
+  const { item } = plugin([summary()], { autoSyncEnabled: true, syncDebounceSeconds: 2 });
+  item.syncEngine.consumeLocalWrites = () => new Set(["Downloaded.md"]);
+  const running = item.syncNow();
+  item.pendingEventPaths.add("Downloaded.md");
+  await running;
+  assert.equal(item.dirtyPaths.size, 0);
+  assert.equal(item.timers.isRunning("edits"), false);
+});
+
+test("a timer started again replaces the first one, and a stopped one never runs", async () => {
+  const timers = new Timers();
+  const ran = [];
+  timers.after("a", 5, () => ran.push("first"));
+  timers.after("a", 10, () => ran.push("second"));
+  timers.after("b", 5, () => ran.push("stopped"));
+  assert.equal(timers.stop("b"), true);
+  assert.equal(timers.stop("b"), false);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.deepEqual(ran, ["second"]);
+  assert.equal(timers.isRunning("a"), false);
+  timers.every("c", 5, () => ran.push("c"));
+  timers.stopAll();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(ran, ["second"]);
 });

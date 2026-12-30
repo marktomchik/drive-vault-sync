@@ -1,6 +1,7 @@
 // "Keep only the newest copy of a note": which same-named Drive files may go to the trash.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { savedState } from "./engineOptions.mjs";
 import { loadSource } from "./source.mjs";
 
 const { GoogleDriveClient, SyncEngine, pickOlderCopies, trashOlderCopies } = await loadSource({
@@ -83,7 +84,7 @@ test("the engine trashes originals and older copies once, and only while the set
   const run = async (enabled) => {
     const drive = new FakeDrive(files);
     const logs = [];
-    const engine = new SyncEngine({ drive, appendLog: async (event, details) => { logs.push([event, details]); }, getExternalDedupe: () => enabled });
+    const engine = new SyncEngine({ drive, ...savedState({}, { externalDedupe: enabled }), appendLog: async (event, details) => { logs.push([event, details]); } });
     engine.pendingTrash = enabled ? ["orig"] : [];
     engine.pendingDedupe = { state, paths: [note] };
     await engine.finishExternalImport();

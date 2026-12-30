@@ -32,7 +32,7 @@ const { default: Plugin } = await loadSource({ main: ["default"] }, `
   export const confirmAuthImport = asked("confirmAuthImport");
   export const chooseDisconnect = asked("chooseDisconnect");
   export const confirmDangerAction = asked("confirmDangerAction");
-  export class AuthExportModal {} export class BrowserFlowModal {} export class DeviceFlowModal {} export class ExternalPreviewModal {}
+  export const showAuthExportModal = asked("x"); export class BrowserFlowModal {} export class DeviceFlowModal {} export class ExternalPreviewModal {}
   export class SyncFailuresModal {} export class SyncLogModal {} export class SyncProgressModal {} export class LargeDeletionModal {}
   export const COUNT_LABELS = {}, relativeTime = () => "", confirmFirstSync = asked("confirmFirstSync");
   export const destructive = (button) => button, labelledBy = () => {};

@@ -7,7 +7,7 @@ export type MergeResult =
 const MAX_EDIT_DISTANCE = 2000;
 
 /** Base lines [start, end) were replaced with `lines`. */
-type Hunk = { start: number; end: number; lines: string[] };
+export type Hunk = { start: number; end: number; lines: string[] };
 
 /** Line-based three-way merge. Anything it cannot combine with certainty is reported as a conflict. */
 export class MergeEngine {
@@ -21,8 +21,8 @@ export class MergeEngine {
 
     // Splitting on "\n" keeps the end of the file as an element of its own, so a missing last line break survives.
     const baseLines = base.split("\n");
-    const localHunks = diffLines(baseLines, local.split("\n"));
-    const remoteHunks = diffLines(baseLines, remote.split("\n"));
+    const localHunks = compareLines(baseLines, local.split("\n"));
+    const remoteHunks = compareLines(baseLines, remote.split("\n"));
     if (!localHunks || !remoteHunks) {
       return { status: "conflict", reason: "The versions differ too much to be combined." };
     }
@@ -34,6 +34,16 @@ export function mergeText(base: string, local: string, remote: string): { clean:
   const result = new MergeEngine().merge("note.md", base, local, remote);
   if (result.status === "conflict") return { clean: false, text: "" };
   return { clean: true, text: result.status === "no-changes" ? local : result.content };
+}
+
+/** Where two texts differ, for showing it. Texts that are too far apart count as one big change. */
+export function lineChanges(before: string[], after: string[]): Hunk[] {
+  return compareLines(before, after) ?? [{ start: 0, end: before.length, lines: after }];
+}
+
+/** Lines replaced, added or removed; a replaced line counts once. */
+export function countChangedLines(before: string, after: string): number {
+  return lineChanges(before.split("\n"), after.split("\n")).reduce((sum, { start, end, lines }) => sum + Math.max(end - start, lines.length), 0);
 }
 
 function combine(base: string[], local: Hunk[], remote: Hunk[]): MergeResult {
@@ -79,7 +89,7 @@ function sameHunk(a: Hunk, b: Hunk): boolean {
 }
 
 /** Myers' O(ND) comparison; undefined when the texts are too far apart. */
-function diffLines(before: string[], after: string[]): Hunk[] | undefined {
+function compareLines(before: string[], after: string[]): Hunk[] | undefined {
   let head = 0;
   while (head < before.length && head < after.length && before[head] === after[head]) head += 1;
   let tail = 0;

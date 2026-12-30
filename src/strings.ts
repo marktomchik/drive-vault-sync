@@ -2265,10 +2265,6 @@ const strings = {
     "Another file has the same name with different upper or lower case letters. Rename one of them.",
     "Інший файл має таку саму назву, лише з іншими великими чи малими літерами. Перейменуй один із них."
   ],
-  thereAreTooManyCopiesOf: [
-    "There are too many copies of “{path}” in this folder. Delete or rename the ones you do not need, then press “Sync now”.",
-    "У цій папці забагато копій «{path}». Видали або перейменуй зайві й натисни «Синхронізувати зараз»."
-  ],
   isNoLongerOnThisDevice: [
     "“{path}” is no longer on this device. Press “Sync now” to try again.",
     "«{path}» уже немає на цьому пристрої. Натисни «Синхронізувати зараз», щоб спробувати ще раз."

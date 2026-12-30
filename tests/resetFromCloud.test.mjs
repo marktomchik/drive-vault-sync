@@ -1,6 +1,7 @@
 // First sync with "Download from Google Drive": files that already match are not downloaded again.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { savedState } from "./engineOptions.mjs";
 import { loadSource } from "./source.mjs";
 
 const { SyncEngine } = await loadSource({ sync: ["SyncEngine"] });
@@ -14,13 +15,7 @@ function createEngine(local, cloud) {
     scanner: { scan: async () => local, read: async (path) => `text of ${path}` },
     provider: { prepare: async () => ({ manifest: { files }, filesFolderId: "f" }), download: async (path) => ({ content: `cloud ${path}`, isText: true }), save: async () => ({ contested: [], changedByOthers: false }) },
     drive: { saveManifest: async () => {} },
-    getBackupEnabled: () => false,
-    setIndex: async (index) => { result.index = index; },
-    getIndex: () => ({}),
-    getLocalManifest: () => undefined,
-    setLocalManifest: async () => {},
-    getDeviceId: () => "dev",
-    getDeviceName: () => "PC"
+    ...savedState({}, { backupEnabled: false }, ({ index }) => { if (index) result.index = index; })
   });
   engine.log = async () => {};
   engine.writeLocal = async (path) => { result.writes.push(path); };

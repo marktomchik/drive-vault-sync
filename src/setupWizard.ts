@@ -1,5 +1,5 @@
 import { App, Modal, Setting, setIcon } from "obsidian";
-import { canUseBrowserFlow } from "./auth";
+import { canUseBrowserFlow } from "./browserSignIn";
 import { explainError } from "./errors";
 import type DriveVaultSyncPlugin from "./main";
 import { t } from "./strings";

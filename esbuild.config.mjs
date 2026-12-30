@@ -1,45 +1,25 @@
-import esbuild from "esbuild";
-import process from "process";
-import { builtinModules } from "module";
+// `node esbuild.config.mjs production` builds main.js once; without "production" it is rebuilt after every change.
+import { builtinModules } from "node:module";
+import { build, context } from "esbuild";
 
-const prod = process.argv[2] === "production";
+const release = process.argv.includes("production");
+/** What Obsidian itself provides; everything else goes into main.js. */
+const provided = ["obsidian", "electron", ...builtinModules];
 
-const context = await esbuild.context({
-  banner: {
-    js: "/* Drive Vault Sync — https://github.com/marktomchik/drive-vault-sync */"
-  },
+const options = {
   entryPoints: ["src/main.ts"],
+  outfile: "main.js",
   bundle: true,
-  external: [
-    "obsidian",
-    "electron",
-    "@codemirror/autocomplete",
-    "@codemirror/collab",
-    "@codemirror/commands",
-    "@codemirror/language",
-    "@codemirror/lint",
-    "@codemirror/search",
-    "@codemirror/state",
-    "@codemirror/view",
-    "@lezer/common",
-    "@lezer/highlight",
-    "@lezer/lr",
-    ...builtinModules
-  ],
   format: "cjs",
   target: "es2018",
+  external: provided,
   // Keeps Ukrainian letters as they are instead of six-character escapes.
   charset: "utf8",
-  logLevel: "info",
-  sourcemap: prod ? false : "inline",
-  treeShaking: true,
-  outfile: "main.js",
-  minify: prod
-});
+  banner: { js: "/* Drive Vault Sync — https://github.com/marktomchik/drive-vault-sync */" },
+  minify: release,
+  sourcemap: release ? false : "inline",
+  logLevel: "info"
+};
 
-if (prod) {
-  await context.rebuild();
-  await context.dispose();
-} else {
-  await context.watch();
-}
+if (release) await build(options);
+else await (await context(options)).watch();

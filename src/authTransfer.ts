@@ -2,54 +2,96 @@ import * as QRCode from "qrcode";
 import { DRIVE_SCOPE, FULL_DRIVE_SCOPE, StoredAuth } from "./types";
 import { t } from "./strings";
 
-/** Whoever photographs the code can try passwords on it for as long as they like, so every try must be slow. */
-const PBKDF2_ITERATIONS = 600_000;
-/** Codes made by versions up to 1.3.4 do not say how many iterations they use. */
-const LEGACY_ITERATIONS = 200_000;
-const MAX_ITERATIONS = 5_000_000;
+/**
+ * "Sign in on another device": the sign-in, locked with a password, as a link or a QR code.
+ * Whoever photographs the code can try passwords on it for as long as they like, so every try must be slow.
+ */
+const KEY_ROUNDS = 600_000;
+/** Codes made by versions up to 1.3.4 do not say how many rounds they use. */
+const LEGACY_KEY_ROUNDS = 200_000;
+const MAX_KEY_ROUNDS = 5_000_000;
 export const MIN_TRANSFER_PASSWORD = 8;
 const MAX_CODE_LENGTH = 20_000;
 const SALT_BYTES = 16;
 const IV_BYTES = 12;
+const LINK = "obsidian://drive-vault-sync?payload=";
 
 export type EncryptedPayload = { v: 1 | 2; encrypted: true; iterations?: number; salt: string; iv: string; data: string };
 /** Versions up to 1.3.4 could also make codes without a password (`encrypted: false`). */
 export type AuthTransferPayload = EncryptedPayload | { v: 1; encrypted: false };
 
+// ---- The link ----------------------------------------------------------------
+
 export function buildTransferUrl(payload: AuthTransferPayload): string {
-  const json = JSON.stringify(payload);
-  const b64 = btoa(json).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  return `obsidian://drive-vault-sync?payload=${b64}`;
+  return LINK + btoa(JSON.stringify(payload)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 /** Accepts the bare code, the whole sign-in link, or the link as copied by a camera app or messenger. */
 export function decodeTransferPayload(raw: string): AuthTransferPayload {
-  if (raw.length > MAX_CODE_LENGTH) throw new Error(t("thisIsNotACompleteSign"));
+  const incomplete = () => new Error(t("thisIsNotACompleteSign"));
+  if (raw.length > MAX_CODE_LENGTH) throw incomplete();
   let text = raw.trim();
   try {
     text = decodeURIComponent(text);
   } catch {
     // Not URL-encoded.
   }
-  const link = text.match(/payload=([^&#]+)/);
-  if (link) text = link[1];
-  text = text.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
-  while (text.length % 4) text += "=";
-  const payload = JSON.parse(atob(text)) as AuthTransferPayload | null;
-  if (!payload || (payload.v !== 1 && payload.v !== 2) || typeof payload.encrypted !== "boolean") throw new Error(t("thisIsNotACompleteSign"));
-  if (payload.encrypted && !isEncryptedPayload(payload)) throw new Error(t("thisIsNotACompleteSign"));
+  const code = (/payload=([^&#]+)/.exec(text)?.[1] ?? text).replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "");
+  const payload = JSON.parse(atob(code)) as Partial<EncryptedPayload> | null;
+  if (payload?.v === 1 && (payload.encrypted as boolean | undefined) === false) return payload as unknown as AuthTransferPayload;
+  if (!payload || !isEncryptedPayload(payload)) throw incomplete();
   return payload;
 }
 
-function isEncryptedPayload(payload: EncryptedPayload): boolean {
+function isEncryptedPayload(payload: Partial<EncryptedPayload>): payload is EncryptedPayload {
+  const { v, encrypted, iterations, salt, iv, data } = payload;
   const isHex = (value: unknown, byteCount: number) => typeof value === "string" && value.length === byteCount * 2 && /^[0-9a-f]+$/.test(value);
-  const { iterations } = payload;
-  const plausible = payload.v === 1
-    ? iterations === undefined
-    : typeof iterations === "number" && Number.isInteger(iterations) && iterations >= LEGACY_ITERATIONS && iterations <= MAX_ITERATIONS;
-  return plausible && isHex(payload.salt, SALT_BYTES) && isHex(payload.iv, IV_BYTES)
-    && typeof payload.data === "string" && /^[A-Za-z0-9+/]+=*$/.test(payload.data);
+  const plausibleRounds = v === 2
+    ? Number.isInteger(iterations) && Number(iterations) >= LEGACY_KEY_ROUNDS && Number(iterations) <= MAX_KEY_ROUNDS
+    : v === 1 && iterations === undefined;
+  return encrypted === true && plausibleRounds && isHex(salt, SALT_BYTES) && isHex(iv, IV_BYTES)
+    && typeof data === "string" && /^[A-Za-z0-9+/]+=*$/.test(data);
 }
+
+/** Large enough for a phone camera to read from a screen. */
+export function generateQRCodeDataUrl(text: string): Promise<string> {
+  return QRCode.toDataURL(text, { margin: 2, width: 480 });
+}
+
+// ---- The lock ----------------------------------------------------------------
+
+export async function encryptAuth(auth: StoredAuth, password: string): Promise<EncryptedPayload> {
+  if (password.length < MIN_TRANSFER_PASSWORD) throw new Error(t("useAPasswordOfAtLeast", { limit: MIN_TRANSFER_PASSWORD }));
+  const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
+  const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
+  const key = await keyFromPassword(password, salt, KEY_ROUNDS);
+  const locked = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(auth)));
+  return { v: 2, encrypted: true, iterations: KEY_ROUNDS, salt: toHex(salt), iv: toHex(iv), data: toBase64(new Uint8Array(locked)) };
+}
+
+export async function decryptAuth({ salt, iv, data, iterations = LEGACY_KEY_ROUNDS }: EncryptedPayload, password: string): Promise<StoredAuth> {
+  const key = await keyFromPassword(password, fromHex(salt), iterations);
+  const locked = Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
+  let opened: ArrayBuffer;
+  try {
+    opened = await crypto.subtle.decrypt({ name: "AES-GCM", iv: fromHex(iv) }, key, locked);
+  } catch {
+    throw new Error(t("thePasswordDoesNotMatchThis"));
+  }
+  return parseAuth(new TextDecoder().decode(opened));
+}
+
+async function keyFromPassword(password: string, salt: Uint8Array<ArrayBuffer>, iterations: number): Promise<CryptoKey> {
+  const secret = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations }, secret, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+
+const toHex = (bytes: Uint8Array): string => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+const fromHex = (hex: string): Uint8Array<ArrayBuffer> => Uint8Array.from(hex.match(/../g) ?? [], (pair) => parseInt(pair, 16));
+/** Short enough (a sign-in is about 1 KB) to be passed as arguments. */
+const toBase64 = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes));
+
+// ---- What was inside -----------------------------------------------------------
 
 /** Only the known fields, and only when they look like a Google sign-in. The code can come from anyone. */
 function parseAuth(text: string): StoredAuth {
@@ -76,85 +118,4 @@ function parseAuth(text: string): StoredAuth {
   const extra = { token_type: optional("token_type"), client_id: clientId, client_secret: optional("client_secret") };
   for (const [key, value] of Object.entries(extra)) if (value !== undefined) Object.assign(auth, { [key]: value });
   return auth;
-}
-
-export async function encryptAuth(auth: StoredAuth, password: string): Promise<EncryptedPayload> {
-  if (password.length < MIN_TRANSFER_PASSWORD) throw new Error(t("useAPasswordOfAtLeast", { limit: MIN_TRANSFER_PASSWORD }));
-  const enc = new TextEncoder();
-  const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
-  const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
-  const keyMaterial = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveKey"]);
-  const key = await crypto.subtle.deriveKey(
-    { name: "PBKDF2", salt, iterations: PBKDF2_ITERATIONS, hash: "SHA-256" },
-    keyMaterial,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt"]
-  );
-  const plaintext = enc.encode(JSON.stringify(auth));
-  const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plaintext);
-  return {
-    v: 2,
-    encrypted: true,
-    iterations: PBKDF2_ITERATIONS,
-    salt: bufToHex(salt),
-    iv: bufToHex(iv),
-    data: bufToBase64(new Uint8Array(ciphertext))
-  };
-}
-
-export async function decryptAuth(
-  payload: EncryptedPayload,
-  password: string
-): Promise<StoredAuth> {
-  const enc = new TextEncoder();
-  const salt = hexToBuf(payload.salt);
-  const iv = hexToBuf(payload.iv);
-  const data = base64ToBuf(payload.data);
-  const keyMaterial = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveKey"]);
-  const key = await crypto.subtle.deriveKey(
-    { name: "PBKDF2", salt, iterations: payload.iterations ?? LEGACY_ITERATIONS, hash: "SHA-256" },
-    keyMaterial,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["decrypt"]
-  );
-  let plaintext: ArrayBuffer;
-  try {
-    plaintext = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, data);
-  } catch {
-    throw new Error(t("thePasswordDoesNotMatchThis"));
-  }
-  return parseAuth(new TextDecoder().decode(plaintext));
-}
-
-export async function generateQRCodeDataUrl(text: string): Promise<string> {
-  return QRCode.toDataURL(text, { margin: 2, width: 480 });
-}
-
-function bufToHex(buf: Uint8Array): string {
-  return Array.from(buf)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-function hexToBuf(hex: string): Uint8Array<ArrayBuffer> {
-  const result = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < hex.length; i += 2) {
-    result[i / 2] = parseInt(hex.slice(i, i + 2), 16);
-  }
-  return result;
-}
-
-function bufToBase64(buf: Uint8Array): string {
-  let binary = "";
-  for (const byte of buf) binary += String.fromCharCode(byte);
-  return btoa(binary);
-}
-
-function base64ToBuf(b64: string): Uint8Array<ArrayBuffer> {
-  const binary = atob(b64);
-  const result = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) result[i] = binary.charCodeAt(i);
-  return result;
 }

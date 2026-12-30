@@ -7,16 +7,25 @@ import { loadSource, shim } from "./source.mjs";
 
 const FULL = "https://www.googleapis.com/auth/drive";
 const LIMITED = "https://www.googleapis.com/auth/drive.file";
-const { GoogleAuth, canUseBrowserFlow, hasFullDriveScope } = await loadSource({ auth: ["GoogleAuth", "canUseBrowserFlow", "hasFullDriveScope"] });
+const { GoogleAuth, canUseBrowserFlow, hasFullDriveScope } = await loadSource({
+  auth: ["GoogleAuth", "hasFullDriveScope"], browserSignIn: ["canUseBrowserFlow"]
+});
 globalThis.require = (id) => {
   if (id === "http") return http;
   throw new Error(`unexpected require ${id}`);
 };
 
-function createAuth({ desktopId = "desk-id", desktopSecret = "desk-secret" } = {}) {
+function createAuth({ desktopId = "desk-id", desktopSecret = "desk-secret", beforeReplace } = {}) {
   const saved = [];
-  const auth = new GoogleAuth({}, () => "tv-id", () => "tv-secret", () => desktopId, () => desktopSecret, async (data) => { saved.push(data); }, async () => {});
-  return { auth, saved };
+  const rejected = [];
+  const auth = new GoogleAuth({
+    codeClient: () => ({ id: "tv-id", secret: "tv-secret" }),
+    browserClient: () => ({ id: desktopId, secret: desktopSecret }),
+    save: async (stored) => { saved.push(stored); },
+    onRejected: async () => { rejected.push(auth.getAuth()); auth.setAuth(undefined); },
+    beforeReplace
+  });
+  return { auth, saved, rejected };
 }
 
 function answerTokenRequests(answer) {
@@ -37,7 +46,7 @@ const get = (url) => new Promise((resolve, reject) => {
   }).on("error", reject);
 });
 const redirect = (session, query) => {
-  const url = new URL(session.authUrl);
+  const url = new URL(session.url);
   const target = new URL(url.searchParams.get("redirect_uri"));
   target.search = new URLSearchParams({ state: url.searchParams.get("state"), ...query }).toString();
   return get(target);
@@ -47,7 +56,7 @@ test("signs in: PKCE challenge matches the verifier, tokens and the client are s
   const requests = answerTokenRequests(() => ({ access_token: "AT", refresh_token: "RT", expires_in: 3600, scope: FULL }));
   const { auth, saved } = createAuth();
   const session = await auth.startBrowserFlow(true);
-  const url = new URL(session.authUrl);
+  const url = new URL(session.url);
   assert.equal(url.origin + url.pathname, "https://accounts.google.com/o/oauth2/v2/auth");
   assert.equal(url.searchParams.get("scope"), FULL);
   assert.equal(url.searchParams.get("client_id"), "desk-id");
@@ -57,7 +66,7 @@ test("signs in: PKCE challenge matches the verifier, tokens and the client are s
   assert.equal(stored.client_id, "desk-id");
   assert.equal(stored.client_secret, "desk-secret");
   assert.equal(hasFullDriveScope(stored), true);
-  assert.equal(saved.at(-1).auth.refresh_token, "RT");
+  assert.equal(saved.at(-1).refresh_token, "RT");
   const { body } = requests[0];
   assert.equal(body.code, "the-code");
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body.code_verifier));
@@ -80,7 +89,7 @@ test("only files of the plugin are asked for unless full access was chosen", asy
   answerTokenRequests(() => ({ access_token: "AT", refresh_token: "RT", expires_in: 3600, scope: LIMITED }));
   const { auth } = createAuth();
   const session = await auth.startBrowserFlow();
-  assert.equal(new URL(session.authUrl).searchParams.get("scope"), LIMITED);
+  assert.equal(new URL(session.url).searchParams.get("scope"), LIMITED);
   await redirect(session, { code: "c" });
   assert.equal(hasFullDriveScope(await session.done), false);
 });
@@ -111,7 +120,7 @@ test("requests that are not Google's answer neither sign in nor break the sign-i
   const { auth } = createAuth();
   const session = await auth.startBrowserFlow();
   session.done.catch(() => undefined);
-  const { hostname, port } = new URL(new URL(session.authUrl).searchParams.get("redirect_uri"));
+  const { hostname, port } = new URL(new URL(session.url).searchParams.get("redirect_uri"));
   const raw = (text) => new Promise((resolve) => {
     const socket = net.connect(Number(port), hostname, () => socket.write(text));
     socket.on("data", () => socket.destroy()).on("error", () => {}).on("close", resolve);
@@ -131,9 +140,8 @@ test("requests that are not Google's answer neither sign in nor break the sign-i
 
 test("a new sign-in is not stored before the plugin allows it", async () => {
   answerTokenRequests(() => ({ access_token: "AT", refresh_token: "RT", expires_in: 3600, scope: LIMITED }));
-  const { auth, saved } = createAuth();
   let allow;
-  auth.beforeReplace = () => new Promise((resolve) => { allow = resolve; });
+  const { auth, saved } = createAuth({ beforeReplace: () => new Promise((resolve) => { allow = resolve; }) });
   const session = await auth.startBrowserFlow();
   await redirect(session, { code: "c" });
   while (!allow) await new Promise((resolve) => setTimeout(resolve, 5));
@@ -162,7 +170,7 @@ test("other paths (favicon) do not end the sign-in; Cancel does", async () => {
   const { auth } = createAuth();
   const session = await auth.startBrowserFlow();
   const cancelled = assert.rejects(session.done);
-  const base = new URL(session.authUrl).searchParams.get("redirect_uri");
+  const base = new URL(session.url).searchParams.get("redirect_uri");
   assert.equal(await get(`${base}/favicon.ico`), 404);
   session.cancel();
   await cancelled;
@@ -176,5 +184,82 @@ test("needs a computer and a Desktop app client", async () => {
     await assert.rejects(createAuth().auth.startBrowserFlow(), /only in the desktop app/);
   } finally {
     shim.Platform.isDesktopApp = true;
+  }
+});
+
+test("many requests at once renew the access token only once", async () => {
+  const requests = answerTokenRequests(() => ({ access_token: "NEW", expires_in: 3600 }));
+  const { auth, saved } = createAuth();
+  auth.setAuth({ access_token: "OLD", refresh_token: "RT", expires_at: 1, scope: LIMITED });
+  assert.deepEqual(await Promise.all([auth.getValidAccessToken(), auth.getValidAccessToken(), auth.renewAccessToken()]), ["NEW", "NEW", "NEW"]);
+  assert.equal(requests.length, 1);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].refresh_token, "RT");
+});
+
+test("only a final refusal ends the sign-in; an error page or a lost connection does not", async () => {
+  const setTimeoutBefore = globalThis.setTimeout;
+  globalThis.setTimeout = (run, ms, ...rest) => setTimeoutBefore(run, ms > 30_000 ? ms : 0, ...rest);
+  try {
+    const stored = { access_token: "OLD", refresh_token: "RT", expires_at: 1, scope: LIMITED };
+    const { auth, rejected } = createAuth();
+    auth.setAuth(stored);
+    let calls = 0;
+    shim.network.request = async () => { calls += 1; return { status: 502, get json() { return JSON.parse("<html>"); }, text: "<html>" }; };
+    await assert.rejects(auth.getValidAccessToken());
+    assert.equal(calls, 3);
+    shim.network.request = async () => { throw new Error("net::ERR_INTERNET_DISCONNECTED"); };
+    await assert.rejects(auth.getValidAccessToken(), { name: "ConnectionError" });
+    assert.equal(auth.getAuth(), stored);
+    assert.equal(rejected.length, 0);
+    answerTokenRequests(() => ({ error: "invalid_grant" }));
+    await assert.rejects(auth.getValidAccessToken());
+    assert.deepEqual(rejected, [stored]);
+  } finally {
+    globalThis.setTimeout = setTimeoutBefore;
+  }
+});
+
+test("a renewed token of the old account never replaces a new sign-in", async () => {
+  let answer;
+  shim.network.request = () => new Promise((resolve) => { answer = resolve; });
+  const { auth, saved } = createAuth();
+  auth.setAuth({ access_token: "OLD", refresh_token: "RT", expires_at: 1, scope: LIMITED });
+  const token = auth.getValidAccessToken();
+  while (!answer) await new Promise((resolve) => setTimeout(resolve, 1));
+  const other = { access_token: "OTHER", refresh_token: "RT2", expires_at: Date.now() + 3_600_000, scope: LIMITED };
+  auth.setAuth(other);
+  answer({ status: 200, json: { access_token: "LATE", expires_in: 3600 }, text: "" });
+  assert.equal(await token, "OTHER");
+  assert.equal(auth.getAuth(), other);
+  assert.equal(saved.length, 0);
+});
+
+test("sign-in with a code waits as long as Google asks and stops when cancelled", async () => {
+  const setTimeoutBefore = globalThis.setTimeout;
+  const pauses = [];
+  globalThis.setTimeout = (run, ms, ...rest) => { if (ms < 30_000) pauses.push(ms); return setTimeoutBefore(run, ms > 30_000 ? ms : 0, ...rest); };
+  try {
+    const device = { device_code: "DC", user_code: "ABCD-EFGH", verification_url: "https://www.google.com/device", expires_in: 1800, interval: 5 };
+    const answers = [device, { error: "authorization_pending" }, { error: "slow_down" }, { access_token: "AT", refresh_token: "RT", expires_in: 3600, scope: LIMITED }];
+    const requests = answerTokenRequests(() => answers.shift());
+    const { auth, saved } = createAuth();
+    const session = await auth.startDeviceFlow();
+    assert.equal(session.code, "ABCD-EFGH");
+    assert.equal(session.pageHasCode, false);
+    assert.equal(session.url, device.verification_url);
+    assert.equal((await session.done).client_id, "tv-id");
+    assert.deepEqual(pauses, [5000, 5000, 10_000]);
+    assert.equal(requests.at(-1).body.device_code, "DC");
+    assert.equal(saved.length, 1);
+
+    answers.push(device, { error: "authorization_pending" });
+    const second = await auth.startDeviceFlow();
+    second.cancel();
+    await assert.rejects(second.done, /cancelled/i);
+    assert.equal(answers.length, 1, "nothing is asked after Cancel");
+    assert.equal(saved.length, 1);
+  } finally {
+    globalThis.setTimeout = setTimeoutBefore;
   }
 });

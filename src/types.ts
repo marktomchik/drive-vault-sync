@@ -1,155 +1,81 @@
+// Everything saved in data.json or on Google Drive keeps its field names: older versions of the plugin on other
+// devices read the same files.
+
 export const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
 /** Needed to see files that other apps put into the vault folder; only the browser sign-in can request it. */
 export const FULL_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive";
 
-export type DriveVaultSyncSettings = {
-  clientId: string;
-  clientSecret: string;
-  desktopClientId: string;
-  desktopClientSecret: string;
+// Settings ----------------------------------------------------------------------
+
+export type ConflictPolicy = "keep-both" | "prefer-local" | "prefer-remote";
+export type BackupMode = "safety-only" | "timed" | "every-sync";
+export type ExternalImportMode = "on" | "off";
+
+type SignInSettings = {
+  /** OAuth client for the sign-in with a code, and the one for the sign-in through the browser. */
+  clientId: string; clientSecret: string;
+  desktopClientId: string; desktopClientSecret: string;
   /** Ask Google for the whole Drive when signing in through the browser, not only for the files of this plugin. */
   fullDriveAccess: boolean;
-  deviceName: string;
-  conflictPolicy: ConflictPolicy;
-  remoteFolderName: string;
-  autoSyncEnabled: boolean;
-  fullSyncFallbackEnabled: boolean;
+};
+
+type ScheduleSettings = {
+  /** Sync shortly after a note was changed. */
+  autoSyncEnabled: boolean; syncDebounceSeconds: number;
   syncOnStartup: boolean;
-  syncIntervalMinutes: number;
-  cloudWatchEnabled: boolean;
-  cloudWatchIntervalSeconds: number;
-  syncDebounceSeconds: number;
+  /** A full comparison from time to time, whatever the other triggers noticed. */
+  fullSyncFallbackEnabled: boolean; syncIntervalMinutes: number;
+  /** A frequent small question to Google Drive: did another device save something? */
+  cloudWatchEnabled: boolean; cloudWatchIntervalSeconds: number;
   requestConcurrency: number;
+  recentFirstDays: number;
+};
+
+type SafetySettings = {
+  conflictPolicy: ConflictPolicy;
+  /** More deletions than this share of the vault are shown first. */
   maxDeletionPercent: number;
-  ignoredPaths: string;
-  debugMode: boolean;
-  backupEnabled: boolean;
-  backupMode: BackupMode;
-  backupIntervalMinutes: number;
-  maxBackups: number;
+  backupEnabled: boolean; backupMode: BackupMode; backupIntervalMinutes: number; maxBackups: number;
+};
+
+type ExternalSettings = {
   externalImportMode: ExternalImportMode;
   externalMaxFileSizeMB: number;
-  externalTrashOriginals: boolean;
+  externalTrashOriginals: boolean; externalDedupe: boolean;
   externalFullScanHours: number;
-  recentFirstDays: number;
-  externalDedupe: boolean;
   /** Set once 1.3.0 has turned the import on for existing installs, so a later "Off" is respected. */
   externalImportMigrated130?: boolean;
   /** The phone hint about limited access is shown only once per device. */
   externalBlindHintShown?: boolean;
 };
 
-export type ExternalImportMode = "on" | "off";
-
-export type StoredAuth = {
-  access_token: string;
-  refresh_token?: string;
-  expires_at: number;
-  scope?: string;
-  token_type?: string;
-  /** OAuth client that issued the tokens: a refresh only works with the same client. */
-  client_id?: string;
-  client_secret?: string;
+export type DriveVaultSyncSettings = SignInSettings & ScheduleSettings & SafetySettings & ExternalSettings & {
+  deviceName: string;
+  remoteFolderName: string;
+  ignoredPaths: string;
+  debugMode: boolean;
 };
 
-export type ConflictPolicy = "keep-both" | "prefer-local" | "prefer-remote";
-export type InitialSyncDirection = "cloud-to-local" | "local-to-cloud";
-export type BackupMode = "safety-only" | "timed" | "every-sync";
+// Files -------------------------------------------------------------------------
 
-export type SyncStatusState = "disconnected" | "idle" | "syncing" | "error";
+type Content = string | ArrayBuffer;
 
-export type SyncSummary = {
-  startedAt: number;
-  finishedAt?: number;
-  durationMs?: number;
-  uploads: number;
-  downloads: number;
-  localDeletes: number;
-  remoteDeletes: number;
-  conflicts: number;
-  errors: number;
-  /** Notes left for a later sync because the user was typing in them. */
-  deferred?: number;
-  command?: string;
-};
+export type LocalFileMeta = { path: string; hash: string; size: number; mtime?: number };
+export type LocalFile = LocalFileMeta & { content: Content };
 
-export type SyncStatus = {
-  state: SyncStatusState;
-  lastStartedAt?: number;
-  lastFinishedAt?: number;
-  lastDurationMs?: number;
-  lastError?: string;
-  /** The last sync stopped because there was no connection, not because something is wrong. */
-  offline?: boolean;
-  lastSummary?: SyncSummary;
-};
-
-export type SyncIndexEntry = {
-  path: string;
-  lastSyncedHash: string;
-  lastSyncedRemoteId?: string;
-  lastSyncedRemoteRevision?: string;
-  lastSyncedAt: number;
-  baseSnapshot?: string;
-  baseSnapshotHash?: string;
-  deleted?: boolean;
-  /** Left out of the sync on this device: its absence here says nothing about the cloud copy. */
-  excluded?: boolean;
-};
-
-export type SyncRecord = {
-  path: string;
-  fileId?: string;
-  lastKnownRemoteHash: string | null;
-  lastKnownLocalHash: string | null;
-  lastSyncTime: number;
-  /** `updatedAt` of the index entry last synced; after a deletion, of the version that was deleted. */
-  remoteUpdatedAt?: number;
-  lastRemoteModified: number | null;
-  lastLocalModified: number | null;
-  /** Byte size of the file as of lastLocalModified — paired with it to validate the scan cache. */
-  lastLocalSize: number | null;
-  deleted: boolean;
-  deviceId: string;
-};
-
-export type LocalSyncManifest = {
-  version: 1;
-  deviceId: string;
-  updatedAt: number;
-  records: Record<string, SyncRecord>;
-};
-
-export type SyncQueueItem = {
-  id: string;
-  type: "upload" | "delete" | "rename";
-  path: string;
-  createdAt: number;
-  deviceId: string;
-  targetPath?: string;
-};
-
-export type LocalFile = LocalFileMeta & {
-  content: string | ArrayBuffer;
-};
-
-export type RemoteMetadata = {
-  path: string;
-  fileId?: string;
-  hash: string | null;
-  size?: number;
-  modifiedTime: number | null;
+/** What the cloud index says about a file. Deleted files stay listed, so other devices learn about the deletion. */
+export type RemoteFileMeta = LocalFileMeta & {
+  driveFileId: string;
+  /** Drive revision that holds exactly this content. */
   revision?: string;
-  deleted: boolean;
-  deviceId?: string;
+  deleted: boolean; deletedAt?: number;
+  updatedAt: number;
+  /** The device that changed the entry last. */
+  deviceId?: string; deviceName?: string;
 };
+export type RemoteFile = { path: string; content: Content };
 
-export type RemoteChange = RemoteMetadata;
-
-export type RemoteFile = RemoteMetadata & {
-  content: string | ArrayBuffer;
-  isText: boolean;
-};
+// The cloud index and backups ------------------------------------------------------
 
 export type RemoteManifest = {
   version: 1;
@@ -158,88 +84,91 @@ export type RemoteManifest = {
   files: Record<string, RemoteFileMeta>;
   command?: RemoteSyncCommand;
   snapshots?: RemoteSnapshotMeta[];
-  backups?: BackupMeta[];
-  manualBackups?: BackupMeta[];
+  backups?: BackupMeta[]; manualBackups?: BackupMeta[];
 };
 
-export type RemoteSyncCommand = {
-  id: string;
-  type: "replace-local-from-cloud";
-  createdAt: number;
-  createdByDeviceId: string;
-  createdByDeviceName: string;
-};
+type CreatedBy = { id: string; createdAt: number; createdByDeviceId: string; createdByDeviceName: string };
+/** Left in the index by versions up to 1.3.4 after the cloud copy was replaced. */
+export type RemoteSyncCommand = CreatedBy & { type: "replace-local-from-cloud" };
+export type RemoteSnapshotMeta = CreatedBy & { name: string; fileId: string };
 
-export type RemoteSnapshotMeta = {
-  id: string;
-  name: string;
-  fileId: string;
-  createdAt: number;
-  createdByDeviceId: string;
-  createdByDeviceName: string;
-};
-
-export type BackupFileEntry = {
-  driveFileId: string;
-  hash: string;
-  size: number;
-  mtime?: number;
-};
-
-export type BackupFileSource = BackupFileEntry & {
-  content: string | ArrayBuffer;
-  mimeType: string;
-};
-
-export type BackupMeta = {
-  id: string;
-  fileId: string;
-  folderId?: string;
-  name: string;
-  label?: string;
-  kind?: "auto" | "manual";
-  createdAt: number;
-  deviceName: string;
-  changedCount: number;
-  deletedCount: number;
-};
-
-export type BackupData = {
+type BackupDescription = { id: string; createdAt: number; deviceName: string; label?: string; kind?: "auto" | "manual" };
+/** A backup as listed in the index; the content is described by the file `fileId`. */
+export type BackupMeta = BackupDescription & { name: string; fileId: string; folderId?: string; changedCount: number; deletedCount: number };
+export type BackupFileEntry = { driveFileId: string; hash: string; size: number; mtime?: number };
+export type BackupFileSource = Omit<BackupFileEntry, "driveFileId"> & { content: Content; mimeType: string };
+export type BackupData = BackupDescription & {
   v: 1;
-  id: string;
-  createdAt: number;
-  deviceName: string;
-  label?: string;
-  kind?: "auto" | "manual";
-  /** True for backups that store independent copies of file contents instead of live synced file IDs */
+  /** The backup holds its own copies and does not point to the synced files. */
   snapshotFiles?: boolean;
-  /** Only files whose hash changed compared to the previous backup / last known state */
   changedFiles: Record<string, BackupFileEntry>;
-  /** Paths that were deleted in this sync */
   deletedPaths: string[];
 };
 
-export type RemoteFileMeta = {
-  path: string;
-  driveFileId: string;
-  hash: string;
-  size: number;
-  mtime?: number;
-  revision?: string;
-  deleted: boolean;
-  updatedAt: number;
-  deletedAt?: number;
-  deviceId?: string;
-  deviceName?: string;
+/** The cloud index while one operation works with it. */
+export type RemoteState = {
+  rootFolderId: string; filesFolderId: string; manifestFileId?: string;
+  manifest: RemoteManifest;
+  /** The index as it was read, to tell this device's changes from those of others when saving. */
+  loaded?: RemoteManifest;
+  /** Drive revision of the index that `loaded` came from. */
+  manifestRevision?: string;
+  /** Superseded backups; moved to the trash once the index no longer mentions them. */
+  trashAfterSave?: string[];
 };
 
-export type SyncFailureEntry = {
+export type ManifestSaveResult = {
+  /** Paths another device changed at the same time; its version is in the index and ours still has to be compared with it. */
+  contested: string[];
+  /** Another device saved the index while this one was working. */
+  changedByOthers: boolean;
+};
+
+// What this device remembers ----------------------------------------------------------
+
+/** The version of a file both sides had after the last sync. */
+export type SyncIndexEntry = {
   path: string;
-  error: string;
-  operation: string;
-  firstFailedAt: number;
-  lastFailedAt: number;
-  count: number;
+  lastSyncedAt: number;
+  lastSyncedHash: string;
+  lastSyncedRemoteId?: string; lastSyncedRemoteRevision?: string;
+  /** Its text, for combining edits from two devices. */
+  baseSnapshot?: string; baseSnapshotHash?: string;
+  deleted?: boolean;
+  /** Left out of the sync on this device: its absence here says nothing about the cloud copy. */
+  excluded?: boolean;
+};
+
+/** Times and sizes that let the next scan skip files nobody touched. */
+export type SyncRecord = {
+  path: string;
+  deviceId: string;
+  fileId?: string;
+  deleted: boolean;
+  lastSyncTime: number;
+  lastKnownRemoteHash: string | null; lastKnownLocalHash: string | null;
+  /** `updatedAt` of the index entry last synced; after a deletion, of the version that was deleted. */
+  remoteUpdatedAt?: number;
+  lastRemoteModified: number | null;
+  /** The local file had this size at this time; together they tell whether it changed since. */
+  lastLocalModified: number | null; lastLocalSize: number | null;
+};
+
+export type LocalSyncManifest = { version: 1; deviceId: string; updatedAt: number; records: Record<string, SyncRecord> };
+
+/** A file that still has to be sent; see OfflineSyncQueue. */
+export type SyncQueueItem = { id: string; type: "upload" | "delete" | "rename"; path: string; createdAt: number; deviceId: string; targetPath?: string };
+
+export type SyncFailureEntry = { path: string; error: string; operation: string; firstFailedAt: number; lastFailedAt: number; count: number };
+
+/** Remembers a Drive file the import has already dealt with, keyed by its Drive id. */
+export type ExternalAdoptedEntry = {
+  path: string;
+  at: number;
+  /** Revision that was imported; a newer revision is imported again. */
+  revision?: string;
+  /** Created by this plugin while importing, so never an import candidate itself. */
+  own?: boolean;
 };
 
 /** Which cloud copy this vault belongs to; without it a sync could mix two different vaults. */
@@ -263,86 +192,60 @@ export type PendingWrite = {
   content?: string;
 };
 
+export type StoredAuth = {
+  access_token: string; token_type?: string; expires_at: number;
+  refresh_token?: string;
+  scope?: string;
+  /** OAuth client that issued the tokens: a refresh only works with the same client. */
+  client_id?: string; client_secret?: string;
+};
+
 export type PluginData = {
   auth?: StoredAuth;
+  deviceId?: string;
+  vaultId?: string;
+  cloudLink?: CloudLink;
+  initialSyncCompleted?: boolean;
+
   index?: Record<string, SyncIndexEntry>;
   localManifest?: LocalSyncManifest;
-  offlineQueue?: SyncQueueItem[];
-  vaultId?: string;
-  deviceId?: string;
-  appliedCommandIds?: string[];
-  initialSyncCompleted?: boolean;
-  syncStatus?: SyncStatus;
-  lastRemoteUpdatedAt?: number;
-  lastRemoteCommandId?: string;
-  /** Cheap change marker of the remote index file (Drive `version`), used by cloud watch. */
-  lastRemoteManifestVersion?: string;
-  /** Start of the last successful "changed since" check for files added by other apps. */
-  lastExternalScanAt?: number;
-  /** Start of the last complete listing of the vault folder. */
-  lastExternalFullScanAt?: number;
-  externalAdopted?: Record<string, ExternalAdoptedEntry>;
-  syncFailures?: SyncFailureEntry[];
-  cloudLink?: CloudLink;
   pendingWrites?: Record<string, PendingWrite>;
+  offlineQueue?: SyncQueueItem[];
+  appliedCommandIds?: string[];
+
+  syncStatus?: SyncStatus;
+  syncFailures?: SyncFailureEntry[];
+
+  /** What cloud watch saw last: the marker of the index, and what versions up to 1.3.4 compared instead. */
+  lastRemoteManifestVersion?: string;
+  lastRemoteUpdatedAt?: number; lastRemoteCommandId?: string;
+
+  /** Start of the last successful "changed since" check for files added by other apps, and of the last complete listing. */
+  lastExternalScanAt?: number; lastExternalFullScanAt?: number;
+  externalAdopted?: Record<string, ExternalAdoptedEntry>;
 };
 
-/** Remembers a Drive file the import has already dealt with, keyed by its Drive id. */
-export type ExternalAdoptedEntry = {
-  path: string;
-  at: number;
-  /** Revision that was imported; a newer revision is imported again. */
-  revision?: string;
-  /** Created by this plugin while importing, so never an import candidate itself. */
-  own?: boolean;
+export type StoredPluginData = PluginData & { settings?: Partial<DriveVaultSyncSettings> };
+
+// Running and finished syncs ------------------------------------------------------------
+
+export type InitialSyncDirection = "cloud-to-local" | "local-to-cloud";
+
+export type SyncCounters = {
+  uploads: number; downloads: number; localDeletes: number; remoteDeletes: number; conflicts: number; errors: number;
+  /** Notes left for a later sync because the user was typing in them. */
+  deferred: number;
 };
 
-export type StoredPluginData = PluginData & {
-  settings?: Partial<DriveVaultSyncSettings>;
-};
+export type SyncSummary = Omit<SyncCounters, "deferred"> & { startedAt: number; finishedAt?: number; durationMs?: number; deferred?: number; command?: string };
 
-export type LocalFileMeta = {
-  path: string;
-  hash: string;
-  size: number;
-  extension: string;
-  mtime?: number;
-  isText: boolean;
-};
-
-export type RemoteState = {
-  rootFolderId: string;
-  filesFolderId: string;
-  manifestFileId?: string;
-  manifest: RemoteManifest;
-  /** The index as it was read, to tell this device's changes from those of others when saving. */
-  loaded?: RemoteManifest;
-  /** Drive revision of the index that `loaded` came from. */
-  manifestRevision?: string;
-  /** Superseded backups; moved to the trash once the index no longer mentions them. */
-  trashAfterSave?: string[];
-};
-
-export type ManifestSaveResult = {
-  /** Paths another device changed at the same time; its version is in the index and ours still has to be compared with it. */
-  contested: string[];
-  /** Another device saved the index while this one was working. */
-  changedByOthers: boolean;
-};
-
-export type RemoteCleanupCandidate = {
-  id: string;
-  path: string;
-  name: string;
-  modifiedTime: number | null;
-  size?: number;
-  reason: "duplicate" | "orphan";
-  keptFileId?: string;
-};
-
-export type PlannedDeletion = {
-  path: string;
-  direction: "local" | "remote";
+export type SyncStatus = {
+  state: "disconnected" | "idle" | "syncing" | "error";
+  lastStartedAt?: number; lastFinishedAt?: number; lastDurationMs?: number;
+  lastError?: string;
+  /** The last sync stopped because there was no connection, not because something is wrong. */
+  offline?: boolean;
+  lastSummary?: SyncSummary;
 };
 
 /** What a single progress row represents. */
@@ -355,8 +258,6 @@ export type SyncActivityKind =
   | "merge"
   | "conflict"
   | "backup";
-/** @deprecated kept as an alias for older call sites. */
-export type SyncProgressDirection = SyncActivityKind;
 export type SyncProgressItemStatus = "active" | "done" | "error" | "skipped";
 
 export type SyncProgressItem = {
@@ -399,6 +300,18 @@ export type SyncProgressState = {
   error?: string;
 };
 
+// Questions to the user -------------------------------------------------------------------
+
+export type PlannedDeletion = { path: string; direction: "local" | "remote" };
+
+/** A file in the vault folder on Drive that the index does not know. */
+export type RemoteCleanupCandidate = {
+  id: string; name: string; path: string; size?: number; modifiedTime: number | null;
+  /** duplicate: the index uses another file (`keptFileId`) for this path. */
+  reason: "duplicate" | "orphan";
+  keptFileId?: string;
+};
+
 export type ManualConflictDetails = {
   path: string;
   localText: string;
@@ -413,16 +326,12 @@ export type ManualConflictDetails = {
 export type ManualConflictChoice = "keep-local" | "keep-remote" | "keep-both" | "cancel";
 export type RemoteDeleteConflictChoice = "keep-local" | "delete-local" | "cancel";
 
+/** What a new install leaves out: device-specific state, the trash and this plugin's own folder with the sign-in. */
 export function defaultIgnoredPaths(configDir: string, pluginDir?: string): string {
-  const normalizedConfigDir = configDir.replace(/\/+$/, "");
-  return [
-    `${(pluginDir ?? `${normalizedConfigDir}/plugins/drive-vault-sync`).replace(/\/+$/, "")}/`,
-    `${normalizedConfigDir}/workspace.json`,
-    `${normalizedConfigDir}/workspace-mobile.json`,
-    `${normalizedConfigDir}/cache/`,
-    ".sync/",
-    ".trash/"
-  ].join("\n");
+  const withoutSlash = (path: string) => path.replace(/\/+$/, "");
+  const config = withoutSlash(configDir);
+  const plugin = withoutSlash(pluginDir ?? `${config}/plugins/drive-vault-sync`);
+  return [`${plugin}/`, ...["workspace.json", "workspace-mobile.json", "cache/"].map((name) => `${config}/${name}`), ".sync/", ".trash/"].join("\n");
 }
 
 export const DEFAULT_SETTINGS: DriveVaultSyncSettings = {

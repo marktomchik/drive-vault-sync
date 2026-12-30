@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { loadSource } from "./source.mjs";
 
-const { diffLines } = await loadSource({ modals: ["diffLines"] });
+const { diffLines } = await loadSource({ textDiff: ["diffLines"] });
 const lines = (count) => Array.from({ length: count }, (_, index) => `Line ${index}`);
 const changes = (ops) => ops.filter((op) => op.type !== "ctx").map((op) => `${op.type} ${op.line}`);
 

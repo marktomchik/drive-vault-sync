@@ -1,5 +1,5 @@
-import { App, ButtonComponent, Modal, Notice, Platform, Setting, TFile, setIcon } from "obsidian";
-import { BrowserFlowSession, DeviceFlowSession } from "./auth";
+import { App, ButtonComponent, Modal, Notice, Setting, TFile, setIcon } from "obsidian";
+import { CodeSignIn, SignIn } from "./auth";
 import { EncryptedPayload, MIN_TRANSFER_PASSWORD, buildTransferUrl, decryptAuth, encryptAuth, generateQRCodeDataUrl } from "./authTransfer";
 import { explainError } from "./errors";
 import { isNetworkError } from "./googleRequest";
@@ -14,6 +14,7 @@ import {
   kindIcon,
   progressPercent
 } from "./progress";
+import { renderConflictPreview, renderDiff, renderWholeText } from "./textDiff";
 import {
   BackupData,
   BackupMeta,
@@ -29,6 +30,7 @@ import {
   SyncProgressState
 } from "./types";
 import { t } from "./strings";
+import { isLikelyText } from "./utils";
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -227,7 +229,7 @@ export function relativeTime(timestamp: number): string {
 // ---------------------------------------------------------------------------
 
 /** The sign-in did not work: what happened and one way on, without the old code and instructions. */
-function renderSignInFailure(modal: Modal, error: unknown, note: string, retryLabel: string, retry: (onStarted: () => void) => Promise<void>) {
+function renderSignInFailure(modal: Modal, error: unknown, note: string, retryLabel: string, retry: Retry) {
   const { contentEl } = modal;
   if (!contentEl.isConnected) {
     new Notice(explainError(error));
@@ -246,102 +248,83 @@ function renderSignInFailure(modal: Modal, error: unknown, note: string, retryLa
     .addButton((button) => button.setButtonText(t("close")).onClick(() => modal.close()));
 }
 
-export class DeviceFlowModal extends Modal {
-  private timerId?: number;
-  private countdownEl!: HTMLElement;
-  private readonly openedAt = Date.now();
+type Retry = (onStarted: () => void) => Promise<void>;
 
-  constructor(app: App, private session: DeviceFlowSession, private retry: (onStarted: () => void) => Promise<void>) {
+/** Waits for Google together with the person: what to do, a spinner, the way to Google's page and the way out. */
+abstract class SignInModal<S extends SignIn> extends Modal {
+  constructor(app: App, protected session: S, private retry: Retry) {
     super(app);
   }
 
+  protected abstract readonly view: { title: string; steps: string[]; openLabel: string; failureNote: string; retryLabel: string };
+
+  /** What belongs between the steps and the spinner. */
+  protected renderDetails(_container: HTMLElement) {}
+
   onOpen() {
-    const { contentEl } = this;
-    const device = this.session.device;
-    const verificationUrl = device.verification_url_complete ?? device.verification_uri_complete ?? device.verification_url ?? device.verification_uri ?? "";
+    const { contentEl, session } = this;
+    const { title, steps, openLabel, failureNote, retryLabel } = this.view;
     this.modalEl.addClass("dvs-modal");
-    this.titleEl.setText(t("connectGoogleDrive"));
-    contentEl.empty();
-
-    const steps = contentEl.createEl("ol", { cls: "dvs-steps" });
-    steps.createEl("li", { text: t("openTheGooglePageBelowAnd") });
-    steps.createEl("li", { text: t("enterThisCodeWhenGoogleAsks") });
-
-    const codeRow = contentEl.createDiv("dvs-user-code-row");
-    codeRow.createDiv({ text: device.user_code, cls: "dvs-user-code" });
-    const copyButton = codeRow.createEl("button", { text: t("copyCode") });
-    copyButton.addEventListener("click", () => void copyToClipboard(device.user_code, t("codeCopied")));
-
-    contentEl.createEl("p", { text: t("thenAllowAccessThisWindowCloses"), cls: "dvs-muted" });
-    this.countdownEl = contentEl.createEl("p", { cls: "dvs-muted" });
-    const statusEl = contentEl.createDiv("dvs-waiting");
-    const spinner = statusEl.createSpan("dvs-spinner");
-    setIcon(spinner, "loader");
-    statusEl.createSpan({ text: t("waitingForGoogle") });
-
+    this.setTitle(title);
+    const list = contentEl.createEl("ol", { cls: "dvs-steps" });
+    for (const text of steps) list.createEl("li", { text });
+    this.renderDetails(contentEl);
+    const waiting = contentEl.createDiv("dvs-waiting");
+    setIcon(waiting.createSpan("dvs-spinner"), "loader");
+    waiting.createSpan({ text: t("waitingForGoogle") });
     new Setting(contentEl)
-      .addButton((button) => button.setButtonText(t("openGoogleSignInPage")).setCta().onClick(() => window.open(verificationUrl, "_blank")))
-      .addButton((button) => button.setButtonText(t("cancel")).onClick(() => {
-        this.session.cancel();
-        this.close();
-      }));
-    this.timerId = window.setInterval(() => this.renderCountdown(), 1000);
-    this.renderCountdown();
-    this.session.done.then(() => this.close()).catch((error) => {
-      if (this.timerId !== undefined) window.clearInterval(this.timerId);
-      if (contentEl.isConnected) renderSignInFailure(this, error, t("thisCodeNoLongerWorks"), t("getANewCode"), this.retry);
+      .addButton((button) => button.setButtonText(openLabel).setCta().onClick(() => window.open(session.url, "_blank")))
+      .addButton((button) => button.setButtonText(t("cancel")).onClick(() => this.close()));
+    session.done.then(() => this.close(), (error) => {
+      if (contentEl.isConnected) renderSignInFailure(this, error, failureNote, retryLabel, this.retry);
     });
   }
 
   onClose() {
     // However the window was closed: a sign-in nobody sees any more must not finish later.
     this.session.cancel();
-    if (this.timerId !== undefined) window.clearInterval(this.timerId);
     this.contentEl.empty();
-  }
-
-  private renderCountdown() {
-    const remaining = Math.max(0, Math.ceil((this.session.device.expires_in * 1000 - (Date.now() - this.openedAt)) / 1000));
-    const time = `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`;
-    this.countdownEl.setText(t("theCodeExpiresIn", { time }));
   }
 }
 
-/** Shown while the browser sign-in ("Desktop app" client, full access) is waiting for Google. */
-export class BrowserFlowModal extends Modal {
-  constructor(app: App, private session: BrowserFlowSession, private retry: (onStarted: () => void) => Promise<void>) {
-    super(app);
-  }
+/** Sign-in with a code that is entered on Google's page, on this or any other device. */
+export class DeviceFlowModal extends SignInModal<CodeSignIn> {
+  protected readonly view = {
+    title: t("connectGoogleDrive"),
+    steps: [t("openTheGooglePageBelowAnd"), t("enterThisCodeWhenGoogleAsks")],
+    openLabel: t("openGoogleSignInPage"),
+    failureNote: t("thisCodeNoLongerWorks"),
+    retryLabel: t("getANewCode")
+  };
 
-  onOpen() {
-    const { contentEl } = this;
-    this.modalEl.addClass("dvs-modal");
-    this.titleEl.setText(t("signInWithGoogle"));
-    contentEl.empty();
-    const steps = contentEl.createEl("ol", { cls: "dvs-steps" });
-    steps.createEl("li", { text: t("yourBrowserOpenedGooglesSignIn") });
-    steps.createEl("li", { text: t("allowAccessToGoogleDriveIf") });
-    steps.createEl("li", { text: t("whenThePageSaysSignedIn") });
-    const statusEl = contentEl.createDiv("dvs-waiting");
-    const spinner = statusEl.createSpan("dvs-spinner");
-    setIcon(spinner, "loader");
-    statusEl.createSpan({ text: t("waitingForGoogle") });
-    new Setting(contentEl)
-      .addButton((button) => button.setButtonText(t("openTheSignInPageAgain")).setCta().onClick(() => window.open(this.session.authUrl, "_blank")))
-      .addButton((button) => button.setButtonText(t("cancel")).onClick(() => {
-        this.session.cancel();
-        this.close();
-      }));
-    this.session.done.then(() => this.close()).catch((error) => {
-      if (contentEl.isConnected) renderSignInFailure(this, error, "", t("tryAgain"), this.retry);
-    });
-  }
+  protected renderDetails(container: HTMLElement) {
+    const { code, expiresInSeconds } = this.session;
+    const row = container.createDiv("dvs-user-code-row");
+    row.createDiv({ cls: "dvs-user-code", text: code });
+    row.createEl("button", { text: t("copyCode") }).addEventListener("click", () => void copyToClipboard(code, t("codeCopied")));
+    container.createEl("p", { cls: "dvs-muted", text: t("thenAllowAccessThisWindowCloses") });
 
-  onClose() {
-    // Without effect once Google has answered.
-    this.session.cancel();
-    this.contentEl.empty();
+    const countdown = container.createEl("p", { cls: "dvs-muted" });
+    const expiresAt = Date.now() + expiresInSeconds * 1000;
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+      countdown.setText(t("theCodeExpiresIn", { time: `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` }));
+      if (left === 0 || !countdown.isConnected) window.clearInterval(timer);
+    };
+    const timer = window.setInterval(tick, 1000);
+    tick();
   }
+}
+
+/** Sign-in in the browser of this computer ("Desktop app" client). */
+export class BrowserFlowModal extends SignInModal<SignIn> {
+  protected readonly view = {
+    title: t("signInWithGoogle"),
+    steps: [t("yourBrowserOpenedGooglesSignIn"), t("allowAccessToGoogleDriveIf"), t("whenThePageSaysSignedIn")],
+    openLabel: t("openTheSignInPageAgain"),
+    failureNote: "",
+    retryLabel: t("tryAgain")
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -412,65 +395,36 @@ export class ExternalPreviewModal extends Modal {
 // Deletion review
 // ---------------------------------------------------------------------------
 
-export class LargeDeletionModal extends Modal {
-  private selected = new Set<string>();
-  private settled = false;
+/** Tells `answer` which deletions may go ahead; null cancels the whole sync. */
+export class LargeDeletionModal {
+  constructor(private app: App, private deletions: PlannedDeletion[], private percent: number, private answer: (approved: PlannedDeletion[] | null) => void) {}
 
-  constructor(
-    app: App,
-    private deletions: PlannedDeletion[],
-    private percent: number,
-    private resolve: (paths: PlannedDeletion[] | null) => void
-  ) {
-    super(app);
+  open() {
+    void decisionModal<PlannedDeletion[] | null>(this.app, null, (modal, finish) => this.draw(modal, finish)).then(this.answer);
   }
 
-  onOpen() {
-    openDecisionModals += 1;
-    const { contentEl } = this;
-    this.modalEl.addClass("dvs-modal");
-    this.titleEl.setText(t("deleteFilesQuestion", { count: this.deletions.length }));
-    contentEl.empty();
-    const localCount = this.deletions.filter((item) => item.direction === "local").length;
-    const remoteCount = this.deletions.length - localCount;
+  private draw({ titleEl, contentEl }: Modal, finish: (approved: PlannedDeletion[] | null) => void) {
+    const { deletions } = this;
+    const chosen = new Set<string>();
+    const localCount = deletions.filter(({ direction }) => direction === "local").length;
+    const remoteCount = deletions.length - localCount;
+    titleEl.setText(t("deleteFilesQuestion", { count: deletions.length }));
     intro(contentEl, t("thisSyncWouldDeleteFilesOf", { percent: Number(this.percent.toFixed(1)) }));
     const summary = contentEl.createEl("ul", { cls: "dvs-bullets" });
     if (localCount > 0) summary.createEl("li", { text: t("onThisDeviceTheyGoTo", { localCount }) });
     if (remoteCount > 0) summary.createEl("li", { text: t("inGoogleDriveMarkedAsDeleted", { remoteCount }) });
-    // Created here so that the list can update it; the footer comes after the list.
+
+    const where = ({ direction }: PlannedDeletion) => t(direction === "local" ? "deleteOnThisDevice" : "deleteInGoogleDrive");
     let deleteButton: ButtonComponent | undefined;
-    const updateDelete = () => deleteButton?.setButtonText(t("deleteSelected", { count: this.selected.size })).setDisabled(this.selected.size === 0);
-    selectableList(
-      contentEl,
-      this.deletions,
-      this.selected,
-      deletionKey,
-      (item) => item.path,
-      (item) => item.direction === "local" ? t("deleteOnThisDevice") : t("deleteInGoogleDrive"),
-      updateDelete
-    );
+    const countChosen = () => deleteButton?.setButtonText(t("deleteSelected", { count: chosen.size })).setDisabled(chosen.size === 0);
+    selectableList(contentEl, deletions, chosen, deletionKey, ({ path }) => path, where, countChosen);
     new Setting(contentEl)
-      .addButton((button) => button.setButtonText(t("keepAllFiles")).setCta().onClick(() => this.settle([])))
+      .addButton((button) => button.setButtonText(t("keepAllFiles")).setCta().onClick(() => finish([])))
       .addButton((button) => {
-        deleteButton = destructive(button).onClick(() => {
-          this.settle(this.deletions.filter((item) => this.selected.has(deletionKey(item))));
-        });
-        updateDelete();
+        deleteButton = destructive(button).onClick(() => finish(deletions.filter((item) => chosen.has(deletionKey(item)))));
+        countChosen();
       })
-      .addButton((button) => button.setButtonText(t("cancelSync")).onClick(() => this.settle(null)));
-  }
-
-  onClose() {
-    this.settle(null, false);
-    this.contentEl.empty();
-  }
-
-  private settle(value: PlannedDeletion[] | null, close = true) {
-    if (this.settled) return;
-    this.settled = true;
-    openDecisionModals = Math.max(0, openDecisionModals - 1);
-    this.resolve(value);
-    if (close) this.close();
+      .addButton((button) => button.setButtonText(t("cancelSync")).onClick(() => finish(null)));
   }
 }
 
@@ -1136,7 +1090,7 @@ export function showManualConflictModal(app: App, details: ManualConflictDetails
     const diffEl = modal.contentEl.createDiv("dvs-diff dvs-hidden");
     diffButton.addEventListener("click", () => {
       const show = diffEl.hasClass("dvs-hidden");
-      if (show && !diffEl.hasChildNodes()) renderDiff(diffEl, details.remoteText, details.localText, true, t("theirVersionComparedWithYours", { deviceName }));
+      if (show && !diffEl.hasChildNodes()) renderDiff(diffEl, t("theirVersionComparedWithYours", { deviceName }), details.remoteText, details.localText);
       diffEl.toggleClass("dvs-hidden", !show);
       diffButton.setAttribute("aria-expanded", String(show));
       diffButton.setText(show ? t("hideDifferences") : t("showDifferences"));
@@ -1165,89 +1119,74 @@ export function showRemoteDeleteConflictModal(app: App, path: string, deviceName
 // Moving the Google sign-in to another device
 // ---------------------------------------------------------------------------
 
-export class AuthExportModal extends Modal {
-  private password = "";
-  private confirmPassword = "";
-  private qrEl!: HTMLElement;
-  private errorEl!: HTMLElement;
-  private generateBtn!: HTMLButtonElement;
+/** A password field with its name; Enter does the same as the button below. */
+function passwordField(containerEl: HTMLElement, name: string, placeholder: string, onEnter: () => void, description?: string): () => string {
+  const setting = new Setting(containerEl).setName(name);
+  if (description) setting.setDesc(description);
+  let password = "";
+  setting.addText((text) => {
+    const { inputEl } = text.setPlaceholder(placeholder).onChange((value) => { password = value; });
+    inputEl.type = "password";
+    labelledBy(inputEl, setting.nameEl);
+    inputEl.addEventListener("keydown", ({ key }) => { if (key === "Enter") onEnter(); });
+  });
+  return () => password;
+}
 
-  constructor(app: App, private auth: StoredAuth) {
-    super(app);
-  }
+/** A button that works once at a time and shows what went wrong in `errorEl`. */
+function submitButton(setting: Setting, errorEl: HTMLElement, label: string, busyLabel: string, run: () => Promise<void>): () => void {
+  let submit = () => {};
+  setting.addButton((button) => {
+    let busy = false;
+    const work = async () => {
+      if (busy) return;
+      busy = true;
+      errorEl.setText("");
+      button.setDisabled(true).setButtonText(busyLabel);
+      try {
+        await run();
+      } catch (error) {
+        errorEl.setText(explainError(error));
+      } finally {
+        busy = false;
+        button.setDisabled(false).setButtonText(label);
+      }
+    };
+    submit = () => void work();
+    button.setButtonText(label).setCta().onClick(submit);
+  });
+  return submit;
+}
 
-  onOpen() {
-    const { contentEl } = this;
-    this.modalEl.addClass("dvs-modal");
-    this.titleEl.setText(t("signInOnAnotherDevice"));
-    contentEl.empty();
-    intro(contentEl, t("scanThisQrCodeWithThe"));
-    warningCallout(contentEl, "shield-alert").setText(t("theCodeContainsYourGoogleAccess"));
+const errorLine = (containerEl: HTMLElement) => containerEl.createEl("p", { cls: "dvs-error-text", attr: { role: "alert" } });
 
-    const submitOnEnter = (field: HTMLElement) => field.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" && !this.generateBtn.disabled) void this.generate();
-    });
-    const passwordSetting = new Setting(contentEl)
-      .setName(t("password"))
-      .setDesc(t("youEnterItOnceOnThe"));
-    passwordSetting.addText((text) => {
-        text.inputEl.type = "password";
-        labelledBy(text.inputEl, passwordSetting.nameEl);
-        submitOnEnter(text.inputEl);
-        text.setPlaceholder(t("atLeastCharacters", { limit: MIN_TRANSFER_PASSWORD })).onChange((value) => { this.password = value; });
-      });
-    const repeatSetting = new Setting(contentEl).setName(t("repeatPassword"));
-    repeatSetting.addText((text) => {
-        text.inputEl.type = "password";
-        labelledBy(text.inputEl, repeatSetting.nameEl);
-        submitOnEnter(text.inputEl);
-        text.setPlaceholder(t("repeatThePassword")).onChange((value) => { this.confirmPassword = value; });
-      });
-    this.errorEl = contentEl.createEl("p", { cls: "dvs-error-text", attr: { role: "alert" } });
-    new Setting(contentEl).addButton((button) => {
-      this.generateBtn = button.buttonEl;
-      button.setButtonText(t("showQrCode")).setCta().onClick(() => void this.generate());
-    });
-    this.qrEl = contentEl.createDiv("dvs-qr-container");
-  }
+/** Shows the Google sign-in of this device, locked with a password, as a QR code and a link. */
+export function showAuthExportModal(app: App, auth: StoredAuth): void {
+  const modal = new Modal(app);
+  const { contentEl } = modal;
+  modal.modalEl.addClass("dvs-modal");
+  modal.titleEl.setText(t("signInOnAnotherDevice"));
+  modal.onClose = () => contentEl.empty();
+  intro(contentEl, t("scanThisQrCodeWithThe"));
+  warningCallout(contentEl, "shield-alert").setText(t("theCodeContainsYourGoogleAccess"));
 
-  private async generate() {
-    this.errorEl.setText("");
-    if (this.password.length < MIN_TRANSFER_PASSWORD) {
-      this.errorEl.setText(t("useAPasswordOfAtLeast", { limit: MIN_TRANSFER_PASSWORD }));
-      return;
-    }
-    if (this.password !== this.confirmPassword) {
-      this.errorEl.setText(t("thePasswordsDoNotMatch"));
-      return;
-    }
-    this.generateBtn.disabled = true;
-    this.generateBtn.textContent = t("generating");
-    try {
-      const link = buildTransferUrl(await encryptAuth(this.auth, this.password));
-      const qrDataUrl = await generateQRCodeDataUrl(link);
-      this.qrEl.empty();
-      this.qrEl.createEl("img", { attr: { alt: t("qrCodeForSigningInOn"), src: qrDataUrl }, cls: "dvs-qr" });
-      this.qrEl.createEl("p", {
-        text: t("scanItOnTheOtherDevice"),
-        cls: "dvs-muted"
-      });
-      this.qrEl.createEl("p", {
-        text: t("doesTheCameraOnlySearchThe"),
-        cls: "dvs-muted"
-      });
-      this.qrEl.createEl("button", { text: t("copySignInLink"), cls: "mod-cta" }).addEventListener("click", () => void copySignInLink(link));
-    } catch (error) {
-      this.errorEl.setText(explainError(error));
-    } finally {
-      this.generateBtn.disabled = false;
-      this.generateBtn.textContent = t("showQrCode");
-    }
-  }
-
-  onClose() {
-    this.contentEl.empty();
-  }
+  let submit = () => {};
+  const password = passwordField(contentEl, t("password"), t("atLeastCharacters", { limit: MIN_TRANSFER_PASSWORD }), () => submit(), t("youEnterItOnceOnThe"));
+  const repeated = passwordField(contentEl, t("repeatPassword"), t("repeatThePassword"), () => submit());
+  const errorEl = errorLine(contentEl);
+  const buttonRow = new Setting(contentEl);
+  const codeEl = contentEl.createDiv("dvs-qr-container");
+  submit = submitButton(buttonRow, errorEl, t("showQrCode"), t("generating"), async () => {
+    if (password().length < MIN_TRANSFER_PASSWORD) throw new Error(t("useAPasswordOfAtLeast", { limit: MIN_TRANSFER_PASSWORD }));
+    if (password() !== repeated()) throw new Error(t("thePasswordsDoNotMatch"));
+    const link = buildTransferUrl(await encryptAuth(auth, password()));
+    const src = await generateQRCodeDataUrl(link);
+    codeEl.empty();
+    codeEl.createEl("img", { cls: "dvs-qr", attr: { src, alt: t("qrCodeForSigningInOn") } });
+    for (const text of [t("scanItOnTheOtherDevice"), t("doesTheCameraOnlySearchThe")]) codeEl.createEl("p", { cls: "dvs-muted", text });
+    codeEl.createEl("button", { cls: "mod-cta", text: t("copySignInLink") }).addEventListener("click", () => void copySignInLink(link));
+  });
+  modal.open();
 }
 
 async function copySignInLink(link: string) {
@@ -1260,40 +1199,18 @@ async function copySignInLink(link: string) {
 }
 
 export function showAuthImportModal(app: App, payload: EncryptedPayload): Promise<StoredAuth | null> {
-  return decisionModal<StoredAuth | null>(app, null, (modal, finish) => {
-    modal.titleEl.setText(t("signInWithACodeFrom"));
-    intro(modal.contentEl, t("enterThePasswordYouChoseOn"));
-    let password = "";
-    const errorEl = modal.contentEl.createEl("p", { cls: "dvs-error-text", attr: { role: "alert" } });
-    let importBtn!: HTMLButtonElement;
-    const passwordSetting = new Setting(modal.contentEl).setName(t("password"));
-    passwordSetting.addText((text) => {
-        text.inputEl.type = "password";
-        labelledBy(text.inputEl, passwordSetting.nameEl);
-        text.setPlaceholder(t("password")).onChange((value) => { password = value; });
-        text.inputEl.addEventListener("keydown", (event) => { if (event.key === "Enter") importBtn.click(); });
-      });
-    new Setting(modal.contentEl)
-      .addButton((button) => {
-        importBtn = button.buttonEl;
-        button.setButtonText(t("signIn")).setCta().onClick(async () => {
-          errorEl.setText("");
-          if (!password) {
-            errorEl.setText(t("enterThePassword"));
-            return;
-          }
-          importBtn.disabled = true;
-          importBtn.textContent = t("checking");
-          try {
-            finish(await decryptAuth(payload, password));
-          } catch (error) {
-            errorEl.setText(explainError(error));
-            importBtn.disabled = false;
-            importBtn.textContent = t("signIn");
-          }
-        });
-      })
-      .addButton((button) => button.setButtonText(t("cancel")).onClick(() => finish(null)));
+  return decisionModal<StoredAuth | null>(app, null, ({ titleEl, contentEl }, finish) => {
+    titleEl.setText(t("signInWithACodeFrom"));
+    intro(contentEl, t("enterThePasswordYouChoseOn"));
+    const errorEl = errorLine(contentEl);
+    let submit = () => {};
+    const password = passwordField(contentEl, t("password"), t("password"), () => submit());
+    const buttons = new Setting(contentEl);
+    submit = submitButton(buttons, errorEl, t("signIn"), t("checking"), async () => {
+      if (!password()) throw new Error(t("enterThePassword"));
+      finish(await decryptAuth(payload, password()));
+    });
+    buttons.addButton((button) => button.setButtonText(t("cancel")).onClick(() => finish(null)));
   });
 }
 
@@ -1303,88 +1220,78 @@ export function showAuthImportModal(app: App, payload: EncryptedPayload): Promis
 
 export type BackupRestoreChoice = { type: "all" } | { type: "file"; path: string };
 
-export function showBackupRestoreModal(
-  app: App,
-  backup: BackupMeta,
-  data: BackupData,
-  downloadFile: (fileId: string) => Promise<ArrayBuffer>
-): Promise<BackupRestoreChoice | null> {
-  return decisionModal<BackupRestoreChoice | null>(app, null, (modal, finish) => {
-    modal.titleEl.setText(backup.label ? t("backup", { label: backup.label }) : t("backup2"));
-    modal.contentEl.createDiv({ text: `${new Date(backup.createdAt).toLocaleString()} · ${backup.deviceName}`, cls: "dvs-muted" });
-    intro(modal.contentEl, backup.kind === "manual"
-      ? t("aFullCopyOfFilesRestoring", { changedCount: backup.changedCount })
-      : t("changedAndDeletedFilesWereSaved", { changedCount: backup.changedCount, deletedCount: backup.deletedCount }));
-    const hasSnapshotFiles = data.snapshotFiles === true || backup.folderId !== undefined;
-    if (!hasSnapshotFiles) {
-      modal.contentEl.createEl("p", {
-        text: t("thisIsAnOlderBackupFormat"),
-        cls: "dvs-diff-meta"
-      });
-    }
+/** What a backup holds; the user restores one file or all of it. `download` fetches the saved version of a file. */
+export function showBackupRestoreModal(app: App, backup: BackupMeta, data: BackupData, download: (fileId: string) => Promise<ArrayBuffer>): Promise<BackupRestoreChoice | null> {
+  const { label, deviceName, changedCount, deletedCount } = backup;
+  const full = backup.kind === "manual";
+  // The first releases saved only which Drive file a note was, not the text it had then.
+  const holdsText = data.snapshotFiles === true || backup.folderId !== undefined;
+  const deleted = new Set([...data.deletedPaths].sort());
+  const paths = [...Object.keys(data.changedFiles).sort(), ...deleted];
 
-    const changedPaths = Object.keys(data.changedFiles).sort();
-    const deletedPaths = new Set([...data.deletedPaths].sort());
-    const allPaths = [...changedPaths, ...deletedPaths];
-    const search = modal.contentEl.createEl("input", { type: "search", placeholder: t("filterFiles"), cls: "dvs-search" });
-    const listEl = modal.contentEl.createDiv("dvs-file-list");
+  return decisionModal<BackupRestoreChoice | null>(app, null, ({ titleEl, contentEl }, finish) => {
+    titleEl.setText(label ? t("backup", { label }) : t("backup2"));
+    contentEl.createDiv({ cls: "dvs-muted", text: `${new Date(backup.createdAt).toLocaleString()} · ${deviceName}` });
+    intro(contentEl, full ? t("aFullCopyOfFilesRestoring", { changedCount }) : t("changedAndDeletedFilesWereSaved", { changedCount, deletedCount }));
+    if (!holdsText) contentEl.createEl("p", { cls: "dvs-diff-meta", text: t("thisIsAnOlderBackupFormat") });
 
+    const compare = async (path: string, diffEl: HTMLElement) => {
+      const saved = new TextDecoder().decode(await download(data.changedFiles[path].driveFileId));
+      const current = app.vault.getAbstractFileByPath(path);
+      if (!(current instanceof TFile)) return renderWholeText(diffEl, t("theBackedUpVersionTheFile"), saved);
+      renderDiff(diffEl, t("theBackedUpVersionComparedWith"), saved, await app.vault.read(current), holdsText ? undefined : t("thisOlderBackupPointsToThe"));
+    };
+    const search = contentEl.createEl("input", { cls: "dvs-search", type: "search", placeholder: t("filterFiles") });
+    const listEl = contentEl.createDiv("dvs-file-list");
     const renderList = () => {
-      const query = search.value.toLowerCase();
-      const found = allPaths.filter((item) => item.toLowerCase().includes(query));
+      const wanted = search.value.toLowerCase();
+      const found = paths.filter((path) => path.toLowerCase().includes(wanted));
       renderInPages(listEl, found, (path) => {
-        const isDeleted = deletedPaths.has(path);
-        const row = listEl.createDiv("dvs-backup-row");
-        const header = row.createDiv("dvs-backup-row-header");
-        const name = header.createSpan({ text: path });
-        if (isDeleted) name.createSpan({ cls: "dvs-tag", text: t("deletedTag") });
-        else if (backup.kind !== "manual") name.createSpan({ cls: "dvs-tag", text: t("changedTag") });
-        if (!isDeleted && isLikelyTextPath(path)) {
-          const toggle = header.createEl("button", { text: t("compare"), cls: "dvs-small-button" });
-          const diffEl = row.createDiv("dvs-diff");
-          diffEl.addClass("dvs-hidden");
-          let loaded = false;
-          toggle.addEventListener("click", () => {
-            void (async () => {
-              if (loaded) {
-                const visible = !diffEl.hasClass("dvs-hidden");
-                diffEl.toggleClass("dvs-hidden", visible);
-                toggle.textContent = visible ? t("compare") : t("hide");
-                return;
-              }
-              loaded = true;
-              toggle.textContent = t("loading");
-              toggle.disabled = true;
-              try {
-                const entry = data.changedFiles[path];
-                const backupText = new TextDecoder().decode(await downloadFile(entry.driveFileId));
-                const localFile = app.vault.getAbstractFileByPath(path);
-                const localText = localFile instanceof TFile ? await app.vault.read(localFile) : undefined;
-                diffEl.empty();
-                renderDiff(diffEl, backupText, localText, hasSnapshotFiles);
-              } catch (error) {
-                diffEl.setText(explainError(error));
-              }
-              toggle.textContent = t("hide");
-              toggle.disabled = false;
-              diffEl.removeClass("dvs-hidden");
-            })();
-          });
-        }
-        if (!isDeleted) {
-          const restoreFile = header.createEl("button", { text: t("restore"), cls: "dvs-small-button" });
-          restoreFile.addEventListener("click", () => finish({ type: "file", path }));
-        }
+        const rowEl = listEl.createDiv("dvs-backup-row");
+        const headEl = rowEl.createDiv("dvs-backup-row-header");
+        const nameEl = headEl.createSpan({ text: path });
+        const gone = deleted.has(path);
+        if (gone || !full) nameEl.createSpan({ cls: "dvs-tag", text: t(gone ? "deletedTag" : "changedTag") });
+        if (gone) return;
+        if (isLikelyText(path)) compareButton(headEl, rowEl, (diffEl) => compare(path, diffEl));
+        headEl.createEl("button", { cls: "dvs-small-button", text: t("restore") }).addEventListener("click", () => finish({ type: "file", path }));
       });
       if (found.length === 0) listEl.createDiv({ cls: "dvs-empty", text: t("nothingFound") });
     };
     search.addEventListener("input", renderList);
     renderList();
 
-    new Setting(modal.contentEl)
-      .addButton((button) => destructive(button).setButtonText(backup.kind === "manual" ? t("restoreAllFiles") : t("restoreAllChangedFiles")).onClick(() => finish({ type: "all" })))
+    new Setting(contentEl)
+      .addButton((button) => destructive(button).setButtonText(t(full ? "restoreAllFiles" : "restoreAllChangedFiles")).onClick(() => finish({ type: "all" })))
       .addButton((button) => button.setButtonText(t("cancel")).onClick(() => finish(null)));
   });
+}
+
+/** Opens and closes a comparison below its row; it is made when it is opened for the first time. */
+function compareButton(headEl: HTMLElement, rowEl: HTMLElement, render: (diffEl: HTMLElement) => Promise<void>) {
+  const button = headEl.createEl("button", { cls: "dvs-small-button", text: t("compare") });
+  let diffEl: HTMLElement | undefined;
+  const toggle = async () => {
+    if (diffEl) {
+      const hide = !diffEl.hasClass("dvs-hidden");
+      diffEl.toggleClass("dvs-hidden", hide);
+      button.setText(t(hide ? "compare" : "hide"));
+      return;
+    }
+    button.disabled = true;
+    button.setText(t("loading"));
+    const madeEl = rowEl.createDiv("dvs-diff dvs-hidden");
+    try {
+      await render(madeEl);
+    } catch (error) {
+      madeEl.setText(explainError(error));
+    }
+    diffEl = madeEl;
+    madeEl.removeClass("dvs-hidden");
+    button.disabled = false;
+    button.setText(t("hide"));
+  };
+  button.addEventListener("click", () => void toggle());
 }
 
 export function requestManualBackupName(app: App): Promise<string | null> {
@@ -1406,149 +1313,4 @@ export function requestManualBackupName(app: App): Promise<string | null> {
       .addButton((button) => button.setButtonText(t("createBackup")).setCta().onClick(create))
       .addButton((button) => button.setButtonText(t("cancel")).onClick(() => finish(null)));
   });
-}
-
-function isLikelyTextPath(path: string): boolean {
-  const ext = path.split(".").pop()?.toLowerCase() ?? "";
-  return ["md", "txt", "json", "yaml", "yml", "csv", "css", "js", "ts", "html", "xml", "canvas"].includes(ext);
-}
-
-// ---------------------------------------------------------------------------
-// Text diff
-// ---------------------------------------------------------------------------
-
-const MAX_DIFF_LINES = 300;
-
-function renderDiff(container: HTMLElement, backupText: string, localText?: string, hasSnapshotFiles = true, caption?: string) {
-  container.createEl("p", {
-    text: caption ?? (localText === undefined ? t("theBackedUpVersionTheFile") : t("theBackedUpVersionComparedWith")),
-    cls: "dvs-diff-meta"
-  });
-  const backupLines = backupText.split("\n");
-  const localLines = localText?.split("\n") ?? [];
-  const pre = container.createEl("pre", { cls: "dvs-diff-pre" });
-  if (localText === undefined) {
-    renderTextSnapshot(pre, backupLines);
-    return;
-  }
-  if (backupText === localText) {
-    pre.createSpan({
-      text: hasSnapshotFiles ? t("noDifferences") : t("thisOlderBackupPointsToThe"),
-      cls: "dvs-diff-meta"
-    });
-    return;
-  }
-  let count = 0;
-  const ops = diffLines(backupLines, localLines);
-  // Far from any change the text is the same: only its place is marked, so changes deep in a long note stay visible.
-  const near = nearChanges(ops);
-  for (let index = 0; index < ops.length; index += 1) {
-    const op = ops[index];
-    if (!near[index]) {
-      if (index === 0 || near[index - 1]) pre.createSpan({ text: "⋯\n", cls: "dvs-diff-meta" });
-      continue;
-    }
-    if (count >= MAX_DIFF_LINES) {
-      pre.createSpan({ text: t("comparisonTruncated"), cls: "dvs-diff-meta" });
-      break;
-    }
-    const prefix = op.type === "remove" ? "- " : op.type === "add" ? "+ " : "  ";
-    pre.createSpan({ text: `${prefix}${formatDiffLine(op.line)}\n`, cls: `dvs-diff-${op.type}` });
-    count++;
-  }
-}
-
-function renderTextSnapshot(pre: HTMLElement, lines: string[]) {
-  for (let i = 0; i < Math.min(lines.length, MAX_DIFF_LINES); i++) {
-    pre.createSpan({ text: `- ${formatDiffLine(lines[i])}\n`, cls: "dvs-diff-remove" });
-  }
-  if (lines.length > MAX_DIFF_LINES) pre.createSpan({ text: t("truncated"), cls: "dvs-diff-meta" });
-}
-
-const CONTEXT_LINES = 3;
-
-function nearChanges(ops: DiffOp[]): boolean[] {
-  const near = Array<boolean>(ops.length).fill(false);
-  ops.forEach((op, index) => {
-    if (op.type === "ctx") return;
-    for (let i = Math.max(0, index - CONTEXT_LINES); i <= Math.min(ops.length - 1, index + CONTEXT_LINES); i += 1) near[i] = true;
-  });
-  return near;
-}
-
-const PREVIEW_LINES = 3;
-
-/** The first changed lines of both versions, named by device, so most conflicts can be decided at a glance. */
-function renderConflictPreview(container: HTMLElement, details: ManualConflictDetails, deviceName: string) {
-  const ops = diffLines(details.remoteText.split("\n"), details.localText.split("\n"));
-  const box = container.createDiv("dvs-preview");
-  const side = (name: string, type: DiffOp["type"]) => {
-    const lines = ops.filter((op) => op.type === type && op.line.trim() !== "").map((op) => op.line.trim());
-    const block = box.createDiv("dvs-preview-side");
-    block.createDiv({ cls: "dvs-preview-name", text: name });
-    if (lines.length === 0) block.createDiv({ cls: "dvs-muted", text: t("nothingExtraHere") });
-    for (const line of lines.slice(0, PREVIEW_LINES)) block.createDiv({ cls: "dvs-preview-line", text: line });
-    if (lines.length > PREVIEW_LINES) block.createDiv({ cls: "dvs-muted", text: t("moreLines", { count: lines.length - PREVIEW_LINES }) });
-  };
-  side(t("onlyHere"), "add");
-  side(t("onlyThere", { deviceName }), "remove");
-}
-
-/** Keeps real spaces on phones, where long lines have to wrap at word boundaries. */
-function formatDiffLine(line: string): string {
-  if (line.length === 0) return "␀";
-  return line.replace(/\r/g, "␍").replace(/\t/g, "⇥").replace(/ /g, Platform.isPhone ? " " : "·");
-}
-
-type DiffOp = { type: "ctx" | "add" | "remove"; line: string };
-
-export function diffLines(a: string[], b: string[]): DiffOp[] {
-  let start = 0;
-  while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
-  let endA = a.length;
-  let endB = b.length;
-  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
-    endA -= 1;
-    endB -= 1;
-  }
-  const same = (line: string): DiffOp => ({ type: "ctx", line });
-  return [...a.slice(0, start).map(same), ...diffChangedPart(a.slice(start, endA), b.slice(start, endB)), ...a.slice(endA).map(same)];
-}
-
-function diffChangedPart(a: string[], b: string[]): DiffOp[] {
-  const lcs = computeLcs(a, b);
-  const ops: DiffOp[] = [];
-  let ai = 0, bi = 0, li = 0;
-  while (ai < a.length || bi < b.length) {
-    if (li < lcs.length && ai === lcs[li][0] && bi === lcs[li][1]) {
-      ops.push({ type: "ctx", line: a[ai] });
-      ai++; bi++; li++;
-    } else if (bi < b.length && (li >= lcs.length || bi < lcs[li][1])) {
-      ops.push({ type: "add", line: b[bi++] });
-    } else {
-      ops.push({ type: "remove", line: a[ai++] });
-    }
-  }
-  return ops;
-}
-
-function computeLcs(a: string[], b: string[]): [number, number][] {
-  const m = a.length, n = b.length;
-  if (m === 0 || n === 0) return [];
-  // Cap to avoid O(m·n) memory on huge files; the diff then shows full replace.
-  if (m * n > 40000) return [];
-  const dp: number[][] = Array.from({ length: m + 1 }, (): number[] => Array<number>(n + 1).fill(0));
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      dp[i][j] = a[i - 1] === b[j - 1] ? dp[i - 1][j - 1] + 1 : Math.max(dp[i - 1][j], dp[i][j - 1]);
-    }
-  }
-  const result: [number, number][] = [];
-  let i = m, j = n;
-  while (i > 0 && j > 0) {
-    if (a[i - 1] === b[j - 1]) { result.push([i - 1, j - 1]); i--; j--; }
-    else if (dp[i - 1][j] > dp[i][j - 1]) i--;
-    else j--;
-  }
-  return result.reverse();
 }

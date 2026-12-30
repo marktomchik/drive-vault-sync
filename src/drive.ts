@@ -217,7 +217,7 @@ export class GoogleDriveClient {
   /** Every file in the vault folder. Folders are read side by side, as many as the request queue allows. */
   async listVaultFiles(folderId: string, prefix = ""): Promise<DriveVaultFile[]> {
     const items = await this.listFolder(folderId);
-    const parts = await Promise.all(items.map((item) => item.mimeType === FOLDER_MIME
+    const parts = await Promise.all(items.map(async (item) => item.mimeType === FOLDER_MIME
       ? this.listVaultFiles(item.id, `${prefix}${item.name}/`)
       : [{ ...item, path: prefix + item.name }]));
     return ([] as DriveVaultFile[]).concat(...parts);

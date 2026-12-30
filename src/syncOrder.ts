@@ -1,7 +1,7 @@
 import { LocalFileMeta, RemoteFileMeta } from "./types";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-export const DEFAULT_RECENT_FIRST_DAYS = 14;
+const DEFAULT_RECENT_FIRST_DAYS = 14;
 
 /** Latest known change of a note on either side; 0 when unknown. */
 export function changedAt(local?: Pick<LocalFileMeta, "mtime">, remote?: Partial<RemoteFileMeta>): number {

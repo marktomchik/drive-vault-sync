@@ -29,6 +29,7 @@ export const loadRelease = (root) => loadSource({
   queue: ["RequestQueue"]
 }, dialogs, root);
 const current = await loadRelease();
+const { DEFAULT_SETTINGS } = await loadSource({ types: ["DEFAULT_SETTINGS"] });
 
 // Retries wait for real seconds otherwise.
 globalThis.window = new Proxy(globalThis, {
@@ -277,6 +278,19 @@ export function device(cloud, name, initial = {}, options = {}) {
     offlineQueue: new OfflineSyncQueue(() => state.queue, async (queue) => { state.queue = queue; }, () => deviceId),
     getRemoteFolderName: () => "ObsidianGoogleDriveSync",
     getVaultId: () => vaultId,
+    settings: () => ({
+      ...DEFAULT_SETTINGS, conflictPolicy: state.policy, backupEnabled: state.backup,
+      externalImportMode: state.imports, externalTrashOriginals: state.trashOriginals, externalDedupe: state.trashOriginals
+    }),
+    // The whole folder is checked for files from other apps with every sync.
+    saved: () => ({ index: state.index, localManifest: state.records, cloudLink: state.link, appliedCommandIds: state.commands, pendingWrites: state.pendingWrites, externalAdopted: state.adopted }),
+    remember: async (change) => {
+      if (change.index) state.crash?.("index");
+      const names = { localManifest: "records", cloudLink: "link", appliedCommandIds: "commands", externalAdopted: "adopted" };
+      for (const [key, value] of Object.entries(change)) state[names[key] ?? key] = structuredClone(value);
+    },
+    device: () => ({ deviceId, deviceName: options.deviceName ?? name }),
+    // Releases up to 1.4.0 ask for each value on its own.
     getCloudLink: () => state.link,
     setCloudLink: async (link) => { state.link = link; },
     getPendingWrites: () => state.pendingWrites,
