@@ -1,46 +1,23 @@
 import { SyncQueueItem } from "./types";
 
+/**
+ * Remembers which files could not be sent because the connection was gone, so that a sync starts as soon as it is
+ * back, also after a restart. Only the names are kept: a sync always reads the current content.
+ */
 export class OfflineSyncQueue {
   constructor(
-    private getItems: () => SyncQueueItem[],
-    private setItems: (items: SyncQueueItem[]) => Promise<void>,
-    private getDeviceId: () => string
+    private load: () => SyncQueueItem[],
+    private save: (items: SyncQueueItem[]) => Promise<void>,
+    private deviceId: () => string
   ) {}
 
-  items(): SyncQueueItem[] {
-    return this.getItems();
-  }
-
-  async enqueue(type: SyncQueueItem["type"], path: string, targetPath?: string): Promise<void> {
-    const existing = this.getItems();
-    const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    const next = compactQueue([
-      ...existing,
-      {
-        id,
-        type,
-        path,
-        targetPath,
-        createdAt: Date.now(),
-        deviceId: this.getDeviceId()
-      }
-    ]);
-    await this.setItems(next);
-  }
-
-  async remove(id: string): Promise<void> {
-    await this.setItems(this.getItems().filter((item) => item.id !== id));
+  async enqueue(type: SyncQueueItem["type"], path: string): Promise<void> {
+    const others = this.load().filter((item) => item.type !== type || item.path !== path);
+    const now = Date.now();
+    await this.save([...others, { id: `${now}-${type}-${path}`, type, path, createdAt: now, deviceId: this.deviceId() }]);
   }
 
   async clear(): Promise<void> {
-    if (this.getItems().length > 0) await this.setItems([]);
+    if (this.load().length > 0) await this.save([]);
   }
-}
-
-function compactQueue(items: SyncQueueItem[]): SyncQueueItem[] {
-  const latestByKey = new Map<string, SyncQueueItem>();
-  for (const item of items) {
-    latestByKey.set(`${item.type}:${item.path}:${item.targetPath ?? ""}`, item);
-  }
-  return Array.from(latestByKey.values()).sort((a, b) => a.createdAt - b.createdAt);
 }

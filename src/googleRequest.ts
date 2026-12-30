@@ -1,9 +1,9 @@
 import { requestUrl, RequestUrlParam, RequestUrlResponse } from "obsidian";
 import { t } from "./strings";
+import { sleep } from "./utils";
 
-const REQUEST_RETRY_COUNT = 3;
-const REQUEST_RETRY_DELAY_MS = 1000;
-const REQUEST_TIMEOUT_MS = 60000;
+const ATTEMPTS = 3;
+const PATIENCE_SECONDS = 60;
 /** Large files get extra time: this is a slow mobile connection, in bytes per second. */
 const SLOWEST_TRANSFER_RATE = 64 * 1024;
 
@@ -14,40 +14,31 @@ export type GoogleRequestLimits = {
   retryTimeout?: boolean;
 };
 
-export async function requestGoogleUrl(options: RequestUrlParam, limits: GoogleRequestLimits = {}): Promise<RequestUrlResponse> {
-  const timeoutMs = REQUEST_TIMEOUT_MS + Math.ceil(((limits.bytes ?? 0) / SLOWEST_TRANSFER_RATE) * 1000);
-  let lastError: unknown;
-  for (let attempt = 0; attempt < REQUEST_RETRY_COUNT; attempt++) {
-    if (attempt > 0) {
-      await new Promise(resolve => window.setTimeout(resolve, REQUEST_RETRY_DELAY_MS * attempt));
-    }
+/** Sends a request and repeats it when the connection, not Google, was the problem. */
+export async function requestGoogleUrl(request: RequestUrlParam, { bytes = 0, retryTimeout = true }: GoogleRequestLimits = {}): Promise<RequestUrlResponse> {
+  const seconds = PATIENCE_SECONDS + Math.ceil(bytes / SLOWEST_TRANSFER_RATE);
+  for (let attempt = 1; ; attempt += 1) {
     try {
-      return await withTimeout(requestUrl(options), timeoutMs);
+      return await answerWithin(seconds, requestUrl(request));
     } catch (error) {
-      lastError = error;
-      const repeatable = isDnsResolutionError(error) || (limits.retryTimeout !== false && isTimeoutError(error));
-      if (repeatable && attempt < REQUEST_RETRY_COUNT - 1) continue;
-      throw error;
+      const harmlessToRepeat = isDnsResolutionError(error) || (retryTimeout && isTimeoutError(error));
+      if (attempt === ATTEMPTS || !harmlessToRepeat) throw error;
     }
+    await sleep(attempt * 1000);
   }
-  throw lastError;
 }
 
-/**
- * requestUrl() has no abort/timeout support, so a stalled connection (e.g. a network blip mid-transfer)
- * can leave its promise pending forever, silently freezing the whole sync with no error and no progress.
- * Racing it against a timer bounds the wait; the underlying request may still finish in the background,
- * which is harmless since we stop relying on its result once we've moved on to a retry.
- */
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return new Promise((resolve, reject) => {
-    // No status on purpose: a timeout has already been retried here and must not be retried again by the queue.
-    const timer = window.setTimeout(() => reject(new ConnectionError(t("googleDriveRequestTimedOutAfter", { seconds: Math.round(ms / 1000) }), true)), ms);
-    promise.then(
-      (value) => { window.clearTimeout(timer); resolve(value); },
-      (error) => { window.clearTimeout(timer); reject(error instanceof Error ? error : new Error(String(error))); }
-    );
+/** Obsidian's requests cannot be cancelled and may hang forever when the connection drops: stop waiting instead. */
+async function answerWithin<T>(seconds: number, answer: Promise<T>): Promise<T> {
+  let alarm = 0;
+  const silence = new Promise<never>((_resolve, reject) => {
+    alarm = window.setTimeout(() => reject(new ConnectionError(t("googleDriveRequestTimedOutAfter", { seconds }), true)), seconds * 1000);
   });
+  try {
+    return await Promise.race([answer, silence]);
+  } finally {
+    window.clearTimeout(alarm);
+  }
 }
 
 /**

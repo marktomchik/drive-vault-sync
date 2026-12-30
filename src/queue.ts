@@ -1,72 +1,66 @@
 import { GoogleApiError } from "./googleRequest";
 import { sleep } from "./utils";
 
+const MAX_RETRIES = 5;
+const FIRST_BREAK_MS = 750;
+const LONGEST_BREAK_MS = 30_000;
+
+/**
+ * Lets only a few requests to Google run side by side and repeats those that failed for a passing reason.
+ * When Google asks to slow down, every request waits: the others would be refused too and make the break longer.
+ */
 export class RequestQueue {
-  private active = 0;
-  private readonly pending: Array<() => void> = [];
+  private busy = 0;
+  private waiting: (() => void)[] = [];
+  private pausedUntil = 0;
 
-  constructor(private concurrency: number) {}
+  constructor(private limit: number) {}
 
-  setConcurrency(concurrency: number) {
-    this.concurrency = Math.max(1, concurrency);
-    this.drain();
+  setConcurrency(limit: number): void {
+    this.limit = Math.max(1, limit);
+    while (this.busy < this.limit && this.waiting.length > 0) {
+      this.busy += 1;
+      this.waiting.shift()?.();
+    }
   }
 
-  async run<T>(task: () => Promise<T>, maxRetries = 5): Promise<T> {
-    await this.acquire();
+  async run<T>(task: () => Promise<T>): Promise<T> {
+    if (this.busy < this.limit) this.busy += 1;
+    else await new Promise<void>((resolve) => { this.waiting.push(resolve); });
     try {
-      return await this.withRetries(task, maxRetries);
+      return await this.repeatWhileTemporary(task);
     } finally {
-      this.active -= 1;
-      this.drain();
+      this.leave();
     }
   }
 
-  private acquire(): Promise<void> {
-    if (this.active < this.concurrency) {
-      this.active += 1;
-      return Promise.resolve();
-    }
-    return new Promise((resolve) => {
-      this.pending.push(() => {
-        this.active += 1;
-        resolve();
-      });
-    });
+  /** The place goes straight to the next request in line, unless the limit was lowered meanwhile. */
+  private leave(): void {
+    const next = this.busy <= this.limit ? this.waiting.shift() : undefined;
+    if (next) next();
+    else this.busy -= 1;
   }
 
-  private drain() {
-    while (this.active < this.concurrency && this.pending.length > 0) {
-      const next = this.pending.shift();
-      next?.();
-    }
-  }
-
-  private async withRetries<T>(task: () => Promise<T>, maxRetries: number): Promise<T> {
-    let attempt = 0;
-    while (true) {
+  private async repeatWhileTemporary<T>(task: () => Promise<T>): Promise<T> {
+    for (let failed = 0; ; failed += 1) {
+      const pause = this.pausedUntil - Date.now();
+      if (pause > 0) await sleep(pause);
       try {
         return await task();
       } catch (error) {
-        if (attempt >= maxRetries || !isWorthRetrying(error)) throw error;
-        const jitter = Math.floor(Math.random() * 350);
-        const delay = Math.min(30000, 750 * 2 ** attempt) + jitter;
-        attempt += 1;
-        await sleep(delay);
+        const problem = temporaryProblem(error);
+        if (!problem || failed === MAX_RETRIES) throw error;
+        const breakMs = Math.min(LONGEST_BREAK_MS, FIRST_BREAK_MS * 2 ** failed) + Math.random() * 350;
+        if (problem === "too-many") this.pausedUntil = Math.max(this.pausedUntil, Date.now() + breakMs);
+        else await sleep(breakMs);
       }
     }
   }
 }
 
-/** A full Drive, a revoked sign-in or a forbidden file stays that way: only temporary problems are repeated. */
-function isWorthRetrying(error: unknown): boolean {
-  if (error instanceof GoogleApiError) return error.kind === "rate" || error.status >= 500;
-  const status = getStatus(error);
-  return status !== undefined && [403, 429, 500, 502, 503, 504].includes(status);
-}
-
-function getStatus(error: unknown): number | undefined {
-  if (typeof error !== "object" || error === null) return undefined;
-  const value = (error as { status?: unknown }).status;
-  return typeof value === "number" ? value : undefined;
+/** A full Drive, a revoked sign-in or a forbidden file stays that way, so those are not repeated. */
+function temporaryProblem(error: unknown): "too-many" | "server" | undefined {
+  if (!(error instanceof GoogleApiError)) return undefined;
+  if (error.kind === "rate") return "too-many";
+  return error.status >= 500 && error.kind !== "full" ? "server" : undefined;
 }
