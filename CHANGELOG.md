@@ -26,6 +26,8 @@ Updating from 1.3.4 keeps the sign-in, the settings and the sync state. Devices 
 - A sync without changes takes under a second, also in large vaults; files are transferred side by side.
 - No requests to Google while Obsidian is in the background.
 - Phones and tablets skip new or changed files over 100 MB and list them, instead of crashing.
+- The Google Drive layer, the sign-in, the settings page and most dialogs were written anew: a smaller plugin that needs less memory.
+- Comparing two versions of a long note shows the changed lines, not the whole note as replaced.
 
 ### Changed for new installs only
 - Importing files added by other apps, and moving their originals to the Drive trash, is off until you turn it on. Existing installs keep their settings.

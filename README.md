@@ -109,7 +109,7 @@ git commit -am "Release x.y.z" && git push
 
 ## Credits
 
-Drive Vault Sync is a fork of [Google Drive Vault Sync](https://github.com/Haniewicz/ObsidianGoogleDriveSync) by Haniewicz, used under the MIT license. Haniewicz is credited as a contributor to this project.
+Drive Vault Sync started as a fork of [Google Drive Vault Sync](https://github.com/Haniewicz/ObsidianGoogleDriveSync) by Haniewicz (MIT license). Its code has since been largely rewritten and is developed independently; small parts and the data format still go back to the original.
 
 ## License
 
